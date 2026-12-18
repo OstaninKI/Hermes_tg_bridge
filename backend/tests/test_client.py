@@ -646,6 +646,23 @@ class TestBridgeClient(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(_extract_media_summary(big)["media_skipped_reason"], "too_large")
 
+    async def test_inbound_media_of_unknown_size_is_removed_when_too_large(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict("os.environ", {"TELEGRAM_DM_MEDIA_MAX_BYTES": "100"}):
+            bridge = self.create_bridge(allow_chat_ids=["42"], media_download_root=tmpdir)
+            self.mock_tg.get_entity.return_value = SimpleNamespace(id=42, username="allowed")
+            target = Path(tmpdir) / "6.bin"
+            self.mock_tg.get_messages.return_value = SimpleNamespace(
+                id=6, media=SimpleNamespace(), file=SimpleNamespace(size=None, mime_type=None, name=None)
+            )
+
+            async def fake_download(message, file):
+                Path(file).write_bytes(b"x" * 101)
+                return file
+
+            self.mock_tg.download_media.side_effect = fake_download
+            self.assertIsNone(await bridge.download_media_for_inbox("42", 6, output_path=str(target)))
+            self.assertFalse(target.exists())
+
     async def test_send_file_uses_write_scope(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             upload_root = Path(tmpdir)

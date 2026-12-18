@@ -1563,12 +1563,21 @@ class BridgeClient:
         if _media_too_large(tg_message):
             logger.info("Inbound DM media %s skipped: larger than TELEGRAM_DM_MEDIA_MAX_BYTES", message_id)
             return None
-        return await self._call_telegram(
+        saved = await self._call_telegram(
             self._client.download_media,
             tg_message,
             file=output_path,
             action="download inbound media",
         )
+        # Telegram may not report a size up front, so check what actually landed on disk.
+        # ponytail: the oversized file still hits disk once before removal; abort mid-stream
+        # via progress_callback if one-file disk spikes ever matter.
+        limit = _dm_media_max_bytes()
+        if saved and limit and Path(saved).is_file() and Path(saved).stat().st_size > limit:
+            Path(saved).unlink(missing_ok=True)
+            logger.info("Inbound DM media %s removed: larger than TELEGRAM_DM_MEDIA_MAX_BYTES", message_id)
+            return None
+        return saved
 
     async def search_messages(
         self,
