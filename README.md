@@ -285,6 +285,7 @@ All optional; set them in the systemd unit or `secret.env`.
 | `TELEGRAM_IDEMPOTENCY_MAX_KEYS` | `1000` | Size of the send idempotency cache |
 | `TELEGRAM_DM_INBOX_BACKFILL` | `unread` | Messages from before the first start: `unread`, `none` (only new), `all` (recent history) |
 | `TELEGRAM_DM_MEDIA_RETENTION_DAYS` | `7` | Delete downloaded inbound media after N days; `0` disables cleanup |
+| `TELEGRAM_DM_MEDIA_MAX_BYTES` | `52428800` (50 MiB) | Skip downloading inbound attachments larger than this; the message is still delivered with `media_skipped_reason: too_large`. `0` disables the cap |
 | `HERMES_QR_PASSWORD_TIMEOUT` | `180` | Seconds the QR login waits for the 2FA password |
 | `TELEGRAM_DISABLE_EXTENDED_API` | off | `1` keeps only the endpoints the gateway needs (`/health`, `/me`, `/send_message`, `/dm/*`, `/transcribe_voice`, `/auth/qr/*`); the rest return `404` |
 | `TELEGRAM_PROXY_TYPE` / `_HOST` / `_PORT` / `_SECRET` | — | `socks5` (needs the `[proxy]` extra) or `mtproxy` connection to Telegram. A wrong type or missing host/port stops the backend from starting; it never falls back to a direct connection |

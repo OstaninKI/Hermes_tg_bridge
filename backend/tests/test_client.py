@@ -9,6 +9,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from telethon import types as telethon_types
+
 from hermes_tg_bridge.client import (
     BridgeError,
     BridgeClient,
@@ -593,7 +595,7 @@ class TestBridgeClient(unittest.IsolatedAsyncioTestCase):
 
     async def test_get_incoming_direct_messages_skips_outbound_messages(self) -> None:
         bridge = self.create_bridge(allow_chat_ids=["42"])
-        entity = SimpleNamespace(id=42, username="allowed", first_name="Allowed")
+        entity = telethon_types.User(id=42, username="allowed", first_name="Allowed")
         self.mock_tg.get_entity.return_value = entity
         self.mock_tg.get_messages.return_value = [
             SimpleNamespace(id=9, text="outbound", date="2026-03-14", out=True, sender_id=42),
@@ -603,6 +605,46 @@ class TestBridgeClient(unittest.IsolatedAsyncioTestCase):
         messages = await bridge.get_incoming_direct_messages("42", min_id=8, limit=10)
 
         self.assertEqual([message["id"] for message in messages], [10])
+
+    async def test_get_incoming_direct_messages_rejects_non_private_peer_and_foreign_senders(self) -> None:
+        bridge = self.create_bridge(allow_chat_ids=["42"])
+        self.mock_tg.get_entity.return_value = SimpleNamespace(id=42, title="Group", megagroup=True)
+        with self.assertRaisesRegex(BridgeValidationError, "^Invalid Telegram peer for read incoming direct messages."):
+            await bridge.get_incoming_direct_messages("42")
+
+        bridge = self.create_bridge(allow_chat_ids=["43"])
+        self.mock_tg.get_entity.return_value = telethon_types.User(id=43, first_name="A")
+        self.mock_tg.get_messages.return_value = [
+            SimpleNamespace(id=1, text="a", date="2026-03-14", out=False, sender_id=43),
+            SimpleNamespace(id=2, text="b", date="2026-03-14", out=False, sender_id=99),
+        ]
+        messages = await bridge.get_incoming_direct_messages("43")
+        self.assertEqual([m["id"] for m in messages], [1])
+
+    async def test_search_messages_checks_scope_for_from_user(self) -> None:
+        bridge = self.create_bridge(allow_chat_ids=["42"])
+        self.mock_tg.get_entity.side_effect = lambda peer: SimpleNamespace(id=int(peer), username=None)
+        with self.assertRaises(BridgeForbiddenError):
+            await bridge.search_messages("42", "hi", from_user="99")
+        self.mock_tg.get_messages.assert_not_awaited()
+
+    async def test_scoped_resolution_does_not_reveal_existence_of_out_of_scope_peers(self) -> None:
+        bridge = self.create_bridge(allow_chat_ids=["42"])
+        self.mock_tg.get_entity.side_effect = ValueError("Cannot find any entity")
+        with self.assertRaises(BridgeForbiddenError):
+            await bridge.get_message("@ghost", 1)
+
+    async def test_inbound_media_over_size_limit_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict("os.environ", {"TELEGRAM_DM_MEDIA_MAX_BYTES": "100"}):
+            bridge = self.create_bridge(allow_chat_ids=["42"], media_download_root=tmpdir)
+            self.mock_tg.get_entity.return_value = SimpleNamespace(id=42, username="allowed")
+            big = SimpleNamespace(id=5, media=SimpleNamespace(), file=SimpleNamespace(size=101, mime_type=None, name=None))
+            self.mock_tg.get_messages.return_value = big
+            self.assertIsNone(await bridge.download_media_for_inbox("42", 5, output_path=str(Path(tmpdir) / "5.bin")))
+            self.mock_tg.download_media.assert_not_awaited()
+            from hermes_tg_bridge.client import _extract_media_summary
+
+            self.assertEqual(_extract_media_summary(big)["media_skipped_reason"], "too_large")
 
     async def test_send_file_uses_write_scope(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -796,7 +838,7 @@ class TestBridgeClient(unittest.IsolatedAsyncioTestCase):
     async def test_download_media_fetches_message_once_and_serializes_it(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             download_root = Path(tmpdir)
-            output_file = download_root / "out.bin"
+            output_file = download_root / "downloads" / "out.bin"
             bridge = self.create_bridge(
                 allow_chat_ids=["42"],
                 write_allow_chat_ids=["me", "42"],
@@ -840,7 +882,19 @@ class TestBridgeClient(unittest.IsolatedAsyncioTestCase):
 
             await bridge.download_media("42", 71)
 
-        self.mock_tg.download_media.assert_awaited_once_with(tg_message, file=str(download_root.resolve()))
+        self.mock_tg.download_media.assert_awaited_once_with(tg_message, file=str((download_root / "downloads").resolve()))
+
+    async def test_download_media_cannot_overwrite_inbox_files_in_media_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            download_root = Path(tmpdir)
+            bridge = self.create_bridge(
+                allow_chat_ids=["42"],
+                write_allow_chat_ids=["me", "42"],
+                media_download_root=str(download_root),
+            )
+            with self.assertRaises(BridgeForbiddenError):
+                bridge._resolve_download_target(str(download_root / "42" / "7_photo.jpg"))
+            self.assertTrue(bridge._resolve_inbox_download_target(str(download_root / "42" / "7_photo.jpg")))
 
     async def test_download_media_rejects_output_path_outside_download_root(self) -> None:
         with tempfile.TemporaryDirectory() as root_tmp, tempfile.TemporaryDirectory() as outside_tmp:

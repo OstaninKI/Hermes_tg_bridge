@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import logging
+import os
 import random
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -320,6 +321,24 @@ def _is_video_note(message: Any) -> bool:
     return False
 
 
+DEFAULT_DM_MEDIA_MAX_BYTES = 50 * 1024 * 1024
+
+
+def _dm_media_max_bytes() -> int:
+    """Inbound DM attachment size cap (TELEGRAM_DM_MEDIA_MAX_BYTES); 0 disables the cap."""
+    raw = os.environ.get("TELEGRAM_DM_MEDIA_MAX_BYTES", "").strip()
+    try:
+        return max(0, int(raw)) if raw else DEFAULT_DM_MEDIA_MAX_BYTES
+    except ValueError:
+        return DEFAULT_DM_MEDIA_MAX_BYTES
+
+
+def _media_too_large(message: Any) -> bool:
+    limit = _dm_media_max_bytes()
+    size = getattr(getattr(message, "file", None), "size", None)
+    return bool(limit and isinstance(size, int) and size > limit)
+
+
 def _is_self_destructing(message: Any) -> bool:
     # Telegram API terms §1.4: self-destructing content must be allowed to disappear, so never save it.
     ttl_seconds = getattr(getattr(message, "media", None), "ttl_seconds", None)
@@ -344,6 +363,8 @@ def _extract_media_summary(message: Any, *, premium: bool | None = None) -> dict
         # these flags a consumer cannot tell them from any other audio/video file.
         summary["is_voice_note"] = is_voice
         summary["is_video_note"] = is_video_note
+        if _media_too_large(message):
+            summary["media_skipped_reason"] = "too_large"
     if premium is not None and (is_voice or is_video_note):
         summary["can_transcribe"] = bool(premium)
     return summary
@@ -840,14 +861,17 @@ class BridgeClient:
     def _resolve_download_target(self, output_path: str | None) -> str:
         if self._media_download_root is None:
             raise BridgeForbiddenError("Media downloads require a configured download root.")
+        # Agent-requested downloads live in a subdirectory, apart from where the DM inbox
+        # saves inbound attachments, so they can never overwrite those files.
+        downloads_root = self._media_download_root / "downloads"
         if output_path is None:
-            self._media_download_root.mkdir(parents=True, exist_ok=True)
-            return str(self._media_download_root)
+            downloads_root.mkdir(parents=True, exist_ok=True)
+            return str(downloads_root)
         output_text = str(output_path or "").strip()
         if not output_text:
             raise BridgeValidationError("output_path must not be empty.")
         resolved = Path(output_text).expanduser().resolve()
-        if not _is_path_inside(resolved, self._media_download_root):
+        if not _is_path_inside(resolved, downloads_root):
             raise BridgeForbiddenError("Media download output must be inside the configured download root.")
         resolved.parent.mkdir(parents=True, exist_ok=True)
         return str(resolved)
@@ -969,7 +993,13 @@ class BridgeClient:
         action: str,
         scope: BridgeScope,
     ) -> tuple[Any, set[str]]:
-        entity = await self._resolve_entity(peer, action=action)
+        try:
+            entity = await self._resolve_entity(peer, action=action)
+        except BridgeValidationError:
+            # Do not act as an existence oracle: a peer outside the scope gets the same
+            # "not allowed" answer whether or not it exists.
+            self._check_scope(scope=scope, candidate_keys=_build_candidate_keys(peer=peer), peer=peer, action=action)
+            raise
         candidate_keys = _build_candidate_keys(peer=peer, entity=entity)
         self._check_scope(scope=scope, candidate_keys=candidate_keys, peer=peer, action=action)
         return entity, candidate_keys
@@ -1530,6 +1560,9 @@ class BridgeClient:
         )
         if tg_message is None or getattr(tg_message, "media", None) is None or _is_self_destructing(tg_message):
             return None
+        if _media_too_large(tg_message):
+            logger.info("Inbound DM media %s skipped: larger than TELEGRAM_DM_MEDIA_MAX_BYTES", message_id)
+            return None
         return await self._call_telegram(
             self._client.download_media,
             tg_message,
@@ -1557,7 +1590,11 @@ class BridgeClient:
         )
         from_entity = None
         if from_user is not None:
-            from_entity = await self._resolve_entity(from_user, action="resolve search sender")
+            from_entity, _ = await self._resolve_scoped_entity(
+                from_user,
+                action="reading",
+                scope=policy.read_scope,
+            )
         messages = await self._call_telegram(
             self._client.get_messages,
             entity,
@@ -1919,6 +1956,7 @@ class BridgeClient:
         )
         return {"link": getattr(result, "link", None)}
 
+    # Owner-only: gated by _require_self_write, intentionally not scoped per peer.
     async def join_chat_by_link(
         self,
         link: str,
@@ -2067,6 +2105,7 @@ class BridgeClient:
         out.sort(key=lambda folder: int(folder.get("id", 0)))
         return out
 
+    # Owner-only: gated by _require_self_write, intentionally not scoped per peer.
     async def upsert_dialog_folder(
         self,
         folder_id: int,
@@ -3019,6 +3058,8 @@ class BridgeClient:
     ) -> list[dict[str, Any]]:
         policy = self._resolve_policy(policy_overrides)
         entity = await self._resolve_entity(peer, action="read incoming direct messages")
+        if not isinstance(entity, _telethon_types().User):
+            raise BridgeValidationError("Invalid Telegram peer for read incoming direct messages. Only private chats are supported.")
         candidate_keys = _build_candidate_keys(peer=peer, entity=entity)
         self._check_scope(
             scope=policy.read_scope,
@@ -3036,7 +3077,9 @@ class BridgeClient:
             action="read incoming direct messages",
             **kwargs,
         )
-        return _serialize_messages(messages, entity=entity, skip_outbound=True, premium=self._is_premium)
+        serialized = _serialize_messages(messages, entity=entity, skip_outbound=True, premium=self._is_premium)
+        peer_id = getattr(entity, "id", None)
+        return [m for m in serialized if m.get("sender_id") is None or m.get("sender_id") == peer_id]
 
     async def list_topics(
         self,
