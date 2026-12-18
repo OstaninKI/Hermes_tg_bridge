@@ -248,13 +248,27 @@ def _sanitize_inbound_text(text: str) -> str:
     return _FAKE_HINT_RE.sub("[TG", folded)
 
 
+def _media_roots() -> list[Path]:
+    configured = os.environ.get("HERMES_TG_MEDIA_ROOT", "").strip()
+    if configured:
+        return [Path(configured).expanduser()]
+    # Unset: accept both backend defaults, the systemd layout and a same-user local run
+    # (TELEGRAM_DM_MEDIA_PATH unset, no policy file). Anything else needs the env var.
+    return [Path(DEFAULT_MEDIA_ROOT), Path.home() / ".hermes" / "telethon" / "dm_inbox_media"]
+
+
 def _inside_media_root(path: Path) -> bool:
-    root = Path(os.environ.get("HERMES_TG_MEDIA_ROOT") or DEFAULT_MEDIA_ROOT)
     try:
-        path.resolve().relative_to(root.resolve())
-    except (ValueError, OSError, RuntimeError):
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
         return False
-    return True
+    for root in _media_roots():
+        try:
+            resolved.relative_to(root.resolve())
+            return True
+        except (ValueError, OSError, RuntimeError):
+            continue
+    return False
 
 
 def _normalize_peer_key(value: Any) -> str:
@@ -648,7 +662,10 @@ class TelegramUserAdapter(BasePlatformAdapter):
                 continue
             path = Path(raw_path)
             if not _inside_media_root(path):
-                logger.warning("[telegram_user] refusing inbound media outside the media root: %s", raw_path)
+                logger.warning(
+                    "[telegram_user] refusing inbound media outside the media root (set HERMES_TG_MEDIA_ROOT "
+                    "to the backend's TELEGRAM_DM_MEDIA_PATH): %s", raw_path,
+                )
                 continue
             try:
                 stat = await asyncio.to_thread(path.stat)
@@ -740,6 +757,16 @@ class TelegramUserAdapter(BasePlatformAdapter):
                 if status == 401:
                     logger.error("[telegram_user] bridge rejected our token (%s); stopping poll loop", status)
                     self._set_fatal_error("bridge_unauthorized", str(exc), retryable=False)
+                    self._mark_disconnected()
+                    return
+                detail = _response_detail(exc.response)
+                if status == 403 and "bound to a different policy profile" in detail:
+                    # A config mismatch, not a transient error: retrying would fail forever, silently.
+                    logger.error(
+                        "[telegram_user] the bridge token is pinned to another profile than "
+                        "HERMES_TG_POLICY_PROFILE; stopping poll loop: %s", detail,
+                    )
+                    self._set_fatal_error("bridge_profile_mismatch", detail, retryable=False)
                     self._mark_disconnected()
                     return
                 if status == 429:

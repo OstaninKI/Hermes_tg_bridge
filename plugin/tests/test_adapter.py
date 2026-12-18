@@ -1139,3 +1139,41 @@ def test_sanitize_leaves_ordinary_text_untouched():
 
     family = "\U0001F468\u200d\U0001F469\u200d\U0001F467 ½"
     assert _sanitize_inbound_text(family) == family
+
+
+def test_poll_loop_stops_on_profile_mismatch():
+    class Bridge:
+        calls = 0
+
+        async def poll_inbox(self, limit: int = 10):
+            self.calls += 1
+            request = httpx.Request("GET", "http://bridge.test/dm/inbox/poll")
+            response = httpx.Response(
+                403, request=request, json={"detail": "Token is bound to a different policy profile"}
+            )
+            raise httpx.HTTPStatusError("Forbidden", request=request, response=response)
+
+    bridge = Bridge()
+    adapter = TelegramUserAdapter(AdapterConfig(), bridge=bridge)
+    adapter._mark_connected()
+    adapter._running = True
+
+    async def fake_sleep(_):
+        adapter._running = False
+
+    with patch("adapter.asyncio.sleep", fake_sleep):
+        asyncio.run(adapter._poll_loop())
+
+    assert bridge.calls == 1
+    assert getattr(adapter, "_fatal_error_code", None) == "bridge_profile_mismatch"
+
+
+def test_media_root_unset_accepts_both_backend_defaults(tmp_path, monkeypatch):
+    from adapter import _inside_media_root
+
+    monkeypatch.delenv("HERMES_TG_MEDIA_ROOT")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    local = tmp_path / ".hermes" / "telethon" / "dm_inbox_media" / "1.jpg"
+    assert _inside_media_root(local)
+    assert _inside_media_root(Path("/var/lib/hermes-tg-bridge-media/1.jpg"))
+    assert not _inside_media_root(tmp_path / "elsewhere.jpg")

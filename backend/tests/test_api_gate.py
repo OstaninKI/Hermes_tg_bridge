@@ -194,3 +194,42 @@ class TestProfileTokenBinding(unittest.TestCase):
             self.assertEqual(client.get(path, headers=h).status_code, 403)
         for path in ("/auth/qr/start", "/auth/qr/2fa"):
             self.assertEqual(client.post(path, headers=h, json={}).status_code, 403)
+
+
+@unittest.skipIf(TestClient is None, "fastapi is not installed in this test environment")
+class TestPolicyUnavailable(unittest.TestCase):
+    def tearDown(self) -> None:
+        import hermes_tg_bridge.server as server
+
+        with patch.dict("os.environ", {"TELEGRAM_DISABLE_EXTENDED_API": "0"}, clear=False):
+            importlib.reload(server)
+
+    def test_unreadable_policy_is_503_but_operator_can_still_reach_auth(self) -> None:
+        import tempfile
+
+        from hermes_tg_bridge.config import PolicyStore
+
+        client, server = _client(extended_disabled=False)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        server._policy_store = PolicyStore(tmp.name)  # a directory: exists() but read fails
+        h = {"Authorization": "Bearer secret-token"}
+        self.assertEqual(client.get("/me", headers=h).status_code, 503)
+        self.assertNotEqual(client.get("/auth/qr/status", headers=h).status_code, 503)
+        self.assertEqual(client.get("/me", headers={"Authorization": "Bearer other"}).status_code, 503)
+
+    def test_no_token_mode_stays_open_with_profile_tokens(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from hermes_tg_bridge.config import PolicyStore, token_sha256
+
+        client, server = _client(extended_disabled=False)
+        server._config["api_token"] = None
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "policy.json"
+        path.write_text(json.dumps({"profiles": {"p": {"tokenSha256": token_sha256("t")}}}))
+        server._policy_store = PolicyStore(str(path))
+        self.assertNotEqual(client.get("/auth/qr/status").status_code, 401)

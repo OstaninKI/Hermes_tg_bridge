@@ -250,7 +250,6 @@ class TestSharedBrokerConsumers(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(broker.take_dropped_flag("a"))
         self.assertTrue(broker.take_dropped_flag("b"))
         self.assertFalse(broker.take_dropped_flag("a"))
-        self.assertFalse(hasattr(broker, "prune_acked"))
         pending = broker.list_pending(allowed_senders=[_sender("123")], cursor_map={"123": 2}, limit=10)
         self.assertEqual([e["id"] for e in pending], [3])
         other = broker.list_pending(allowed_senders=[_sender("123")], cursor_map={}, limit=10)
@@ -263,7 +262,7 @@ class TestDenyAndRecovery(unittest.IsolatedAsyncioTestCase):
         from hermes_tg_bridge.server import _resolve_allowed_dm_senders
 
         class Cache:
-            async def resolve(self, bridge, value):
+            async def resolve(self, bridge, value, need_username=False):
                 return {"id": str(value), "username": f"u{value}", "peer": str(value)}
 
         policy = {"read_allow_chat_ids": ["1", "2"], "read_deny_chat_ids": ["u2"]}
@@ -329,3 +328,51 @@ class TestReactionRateLimitAndIdempotencyScope(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(pinned_key, key)
         self.assertNotEqual(_check_send_idempotency(req("/send_message", None, pinned="p2"))[0], key)
 
+
+
+@unittest.skipIf(DmInboxBroker is None, "fastapi is not installed in this test environment")
+class TestSecondReviewFixes(unittest.IsolatedAsyncioTestCase):
+    async def test_username_deny_applies_to_numeric_allow_entry(self) -> None:
+        from hermes_tg_bridge.server import ResolvedPeerCache, _resolve_allowed_dm_senders
+
+        bridge = AsyncMock()
+        bridge.resolve_peer_identifiers.return_value = {"id": "123", "username": "alice", "peer": "123"}
+        policy = {"read_allow_chat_ids": ["123", "456"], "read_deny_chat_ids": ["@alice"]}
+        with patch("hermes_tg_bridge.server.get_resolved_peer_cache", return_value=ResolvedPeerCache()):
+            bridge.resolve_peer_identifiers.side_effect = lambda peer: {
+                "id": str(peer), "username": "alice" if str(peer) == "123" else None, "peer": str(peer)
+            }
+            senders = await _resolve_allowed_dm_senders(bridge, policy)
+        self.assertEqual([s.cursor_key for s in senders], ["456"])
+
+    async def test_username_deny_still_filters_events_when_resolution_fails(self) -> None:
+        from hermes_tg_bridge.server import _match_allowed_dm_sender
+
+        broker = DmInboxBroker()
+        await broker.push({"sender_id": "123", "sender_username": "alice", "id": 7})
+        deny = frozenset({"alice"})
+        pending = broker.list_pending(allowed_senders=[_sender("123")], cursor_map={}, limit=10, deny_keys=deny)
+        self.assertEqual(pending, [])
+        self.assertIsNone(_match_allowed_dm_sender([_sender("123")], "123", "alice", deny_keys=deny))
+
+    async def test_buffer_prunes_only_when_every_consumer_acked(self) -> None:
+        broker = DmInboxBroker(max_events=2)
+        await broker.push({"sender_id": "123", "id": 1})
+        await broker.push({"sender_id": "123", "id": 2})
+        broker.prune_acked({"a": {"123": 2}, "b": {"123": 1}})
+        other = broker.list_pending(allowed_senders=[_sender("123")], cursor_map={"123": 1}, limit=10)
+        self.assertEqual([e["id"] for e in other], [2])  # b has not acked 2 yet
+        broker.prune_acked({"a": {"123": 2}, "b": {"123": 2}})
+        await broker.push({"sender_id": "123", "id": 3})
+        await broker.push({"sender_id": "123", "id": 4})
+        self.assertFalse(broker.take_dropped_flag("a"))  # acked events freed the room
+
+    async def test_recovery_fills_missing_sender_id(self) -> None:
+        from hermes_tg_bridge.server import _recover_dm_events
+
+        bridge = AsyncMock()
+        bridge.get_incoming_direct_messages.return_value = [{"id": 5, "sender_id": None, "date_unix": 1}]
+        out = await _recover_dm_events(
+            bridge=bridge, policy={}, allowed_senders=[_sender("123")], cursor_map={}, limit=10
+        )
+        self.assertEqual([(m["id"], m["sender_id"]) for m in out], [(5, "123")])

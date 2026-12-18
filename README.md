@@ -51,7 +51,7 @@ Telegram  ⇄  backend (Telethon, 127.0.0.1:8765)  ⇄  Hermes plugin "telegram_
 - **`plugin/hermes-telegram-user/`**: the Hermes platform plugin. It polls the backend for DMs and sends replies back.
 - **`skills/telegram-user-bridge-setup/`**: a Hermes skill that lets the agent install all of this for you over chat (see [Agent-assisted install](#agent-assisted-install)).
 - **`skills/telegram-user-bridge-maintenance/`**: a Hermes skill for Hermes updates and debugging: backup before, a checklist after (plugin loaded, settings unchanged, each contact in its profile with its access, cron delivery), and what each log line means.
-- **`deploy/`**: example systemd unit, backend policy and Hermes config, and `update-bridge.sh`, which updates the backend from a GitHub archive with automatic rollback.
+- **`deploy/`**: example systemd unit, backend policy and Hermes config, and `update-bridge.sh`, which updates the backend to a pinned git commit (full SHA) with automatic rollback.
 - **`create_telethon_session.sh`**: an interactive login helper, if you prefer creating the session by hand.
 
 ## Compatibility
@@ -137,9 +137,9 @@ TELEGRAM_BRIDGE_API_TOKEN=<generated token>
 
 Copy [deploy/policy.json.example](deploy/policy.json.example) to `/etc/hermes-tg-bridge/policy.json` (`root:hermes-tg`, mode 0640). Under `profiles.dm_inbox`, list the Telegram ids or `@usernames` that may DM the agent (`read.allow`) and that the agent may reply to (`write.allow`). The backend rejects everyone else.
 
-If `TELEGRAM_POLICY_PATH` is set but the file does not exist, the backend refuses requests (fail closed) instead of running without restrictions.
+If `TELEGRAM_POLICY_PATH` is set but the file is missing or unreadable, the backend answers 503 (fail closed) instead of running without restrictions. `/auth/*` stays reachable with the operator token, so you can still re-login while fixing it.
 
-To bind a client to one profile, add `"tokenSha256": "<sha256 hex of a token>"` to that profile (`printf %s "$TOKEN" | shasum -a 256`). Such a token authenticates only as that profile: a request without `X-Hermes-Policy-Profile` uses it, and naming another profile returns 403. Profile tokens cannot use `/auth/*` (re-login); only the operator token can. `TELEGRAM_BRIDGE_API_TOKEN` stays the operator token and may pick any profile. Without any `tokenSha256` nothing changes. Give each Hermes profile its own token in `HERMES_TG_BRIDGE_API_TOKEN` rather than the operator token, so an agent cannot switch itself to a wider profile.
+To bind a client to one profile, add `"tokenSha256": "<sha256 hex of a token>"` to that profile (`printf %s "$TOKEN" | shasum -a 256`). Such a token authenticates only as that profile: a request without `X-Hermes-Policy-Profile` uses it, and naming another profile returns 403. Profile tokens cannot use `/auth/*` (re-login); only the operator token can. `TELEGRAM_BRIDGE_API_TOKEN` stays the operator token and may pick any profile. Without any `tokenSha256` nothing changes. With `gateway.multiplex_profiles: true` one plugin serves every Hermes profile with one token: pin that token to the plugin's profile (`HERMES_TG_POLICY_PROFILE`, default `dm_inbox`) and keep the operator token out of `~/.hermes/.env`, so the agent cannot switch itself to a wider profile. Separate tokens per Hermes profile need separate gateway processes. If `HERMES_TG_POLICY_PROFILE` names another profile than the token is pinned to, the plugin stops with `bridge_profile_mismatch`. In no-token mode (`TELEGRAM_BRIDGE_ALLOW_NO_TOKEN=1`) requests without a token stay allowed; a profile token then only selects its profile.
 
 ### 4. Start the backend
 
@@ -227,7 +227,7 @@ Environment variables override `gateway.platforms.telegram_user.extra` in Hermes
 | `HERMES_TG_BRIDGE_URL` | `http://127.0.0.1:8765` | Backend URL |
 | `HERMES_TG_POLICY_PROFILE` | `dm_inbox` | Backend policy profile |
 | `HERMES_TG_ALLOWED_USERS` | — | Comma-separated ids/usernames Hermes accepts (also Hermes' own user allowlist). Unset: whoever the backend policy allows. Set but empty means no one |
-| `HERMES_TG_MEDIA_ROOT` | `/var/lib/hermes-tg-bridge-media` | The plugin only attaches inbound media files under this directory; keep it equal to the backend's `TELEGRAM_DM_MEDIA_PATH` |
+| `HERMES_TG_MEDIA_ROOT` | `/var/lib/hermes-tg-bridge-media` and `~/.hermes/telethon/dm_inbox_media` | The plugin only attaches inbound media files under this directory; set it to the backend's `TELEGRAM_DM_MEDIA_PATH` when that is anywhere else (for example next to a custom policy file) |
 | `HERMES_TG_ALLOW_ALL_USERS` | `false` | Accept every sender the backend lets through (dev only) |
 | `HERMES_TG_WRITE_TO` | same as `HERMES_TG_ALLOWED_USERS` | Comma-separated ids/usernames the plugin asks the backend to allow sends to. Set but empty means no one |
 | `HERMES_TG_DENY_FROM` | — | Comma-separated ids/usernames whose DMs the backend must not deliver |
@@ -292,7 +292,7 @@ All optional; set them in the systemd unit or `secret.env`.
 | `TELEGRAM_IDEMPOTENCY_MAX_KEYS` | `1000` | Size of the send idempotency cache |
 | `TELEGRAM_DM_INBOX_BACKFILL` | `unread` | Messages from before the first start: `unread`, `none` (only new), `all` (recent history) |
 | `TELEGRAM_DM_MEDIA_RETENTION_DAYS` | `7` | Delete downloaded inbound media after N days; `0` disables cleanup |
-| `TELEGRAM_DM_MEDIA_MAX_BYTES` | `52428800` (50 MiB) | Skip downloading inbound attachments larger than this; the message is still delivered with `media_skipped_reason: too_large`. `0` disables the cap |
+| `TELEGRAM_DM_MEDIA_MAX_BYTES` | `52428800` (50 MiB) | Skip downloading inbound attachments larger than this; the message is still delivered with `media_skipped_reason: too_large`. Extended `/download_media` refuses such files with 400. `0` disables the cap |
 | `HERMES_QR_PASSWORD_TIMEOUT` | `180` | Seconds the QR login waits for the 2FA password |
 | `TELEGRAM_DISABLE_EXTENDED_API` | off | `1` keeps only the endpoints the gateway needs (`/health`, `/me`, `/send_message`, `/dm/*`, `/transcribe_voice`, `/auth/qr/*`); the rest return `404` |
 | `TELEGRAM_PROXY_TYPE` / `_HOST` / `_PORT` / `_SECRET` | — | `socks5` (needs the `[proxy]` extra) or `mtproxy` connection to Telegram. A wrong type or missing host/port stops the backend from starting; it never falls back to a direct connection |

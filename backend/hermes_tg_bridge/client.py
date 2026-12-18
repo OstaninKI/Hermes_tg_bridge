@@ -333,6 +333,23 @@ def _dm_media_max_bytes() -> int:
         return DEFAULT_DM_MEDIA_MAX_BYTES
 
 
+def _drop_if_over_cap(saved: Any) -> bool:
+    """Delete a downloaded file that exceeds the media cap; True if it was dropped.
+
+    Telegram may not report a size up front, so check what actually landed on disk.
+    # ponytail: the oversized file still hits disk once before removal; abort mid-stream
+    # via progress_callback if one-file disk spikes ever matter.
+    """
+    limit = _dm_media_max_bytes()
+    if not (saved and limit and isinstance(saved, str)):
+        return False
+    path = Path(saved)
+    if not path.is_file() or path.stat().st_size <= limit:
+        return False
+    path.unlink(missing_ok=True)
+    return True
+
+
 def _media_too_large(message: Any) -> bool:
     limit = _dm_media_max_bytes()
     size = getattr(getattr(message, "file", None), "size", None)
@@ -1519,12 +1536,16 @@ class BridgeClient:
             raise BridgeValidationError("Message does not contain downloadable media.")
         if _is_self_destructing(tg_message):
             raise BridgeForbiddenError("Self-destructing media is never saved.")
+        if _media_too_large(tg_message):
+            raise BridgeValidationError("Media is larger than TELEGRAM_DM_MEDIA_MAX_BYTES.")
         file_path = await self._call_telegram(
             self._client.download_media,
             tg_message,
             file=output_path,
             action="download media",
         )
+        if _drop_if_over_cap(file_path):
+            raise BridgeValidationError("Media is larger than TELEGRAM_DM_MEDIA_MAX_BYTES.")
         return {
             "ok": True,
             "path": file_path,
@@ -1569,12 +1590,7 @@ class BridgeClient:
             file=output_path,
             action="download inbound media",
         )
-        # Telegram may not report a size up front, so check what actually landed on disk.
-        # ponytail: the oversized file still hits disk once before removal; abort mid-stream
-        # via progress_callback if one-file disk spikes ever matter.
-        limit = _dm_media_max_bytes()
-        if saved and limit and Path(saved).is_file() and Path(saved).stat().st_size > limit:
-            Path(saved).unlink(missing_ok=True)
+        if _drop_if_over_cap(saved):
             logger.info("Inbound DM media %s removed: larger than TELEGRAM_DM_MEDIA_MAX_BYTES", message_id)
             return None
         return saved

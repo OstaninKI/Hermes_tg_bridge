@@ -396,3 +396,14 @@ class TestPolicySecurityHardening(unittest.TestCase):
             path = Path(temp_dir) / "policy.json"
             path.write_text(json.dumps({"profiles": {"a": {"tokenSha256": token_sha256("tok").upper()}, "b": {}}}))
             self.assertEqual(PolicyStore(str(path)).profile_token_hashes(), {"a": token_sha256("tok")})
+
+
+class TestPolicyStoreOsError(unittest.TestCase):
+    def test_unreadable_policy_raises_value_error(self) -> None:
+        import tempfile
+
+        from hermes_tg_bridge.config import PolicyStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                PolicyStore(tmp).resolve(None)

@@ -162,15 +162,25 @@ class ResolvedPeerCache:
         self._entries: dict[str, tuple[float, dict[str, str | None]]] = {}
         self._lock = asyncio.Lock()
 
-    async def resolve(self, bridge: BridgeClient, peer: str | int) -> dict[str, str | None]:
+    async def resolve(
+        self, bridge: BridgeClient, peer: str | int, *, need_username: bool = False
+    ) -> dict[str, str | None]:
         normalized = _normalize_peer(peer)
+        numeric = {"peer": normalized, "id": normalized, "username": None}
         if normalized and normalized not in {"*", "me"} and normalized.lstrip("-").isdigit():
-            return {
-                "peer": normalized,
-                "id": normalized,
-                "username": None,
-            }
+            if not need_username:
+                return numeric
+            # A username deny must see the username behind a numeric allow entry.
+            try:
+                return await self._resolve_cached(bridge, peer, normalized)
+            except Exception:
+                logger.warning("Could not resolve username for %s; deny is checked per event", normalized)
+                return numeric
+        return await self._resolve_cached(bridge, peer, normalized)
 
+    async def _resolve_cached(
+        self, bridge: BridgeClient, peer: str | int, normalized: str
+    ) -> dict[str, str | None]:
         cache_key = normalized or str(peer).strip()
         now = time.monotonic()
         async with self._lock:
@@ -225,12 +235,30 @@ class DmInboxBroker:
         except TimeoutError:
             return
 
+    def prune_acked(self, all_cursors: dict[str, dict[str, int]]) -> None:
+        """Drop events that every consumer serving their sender has acked.
+
+        Without pruning the ring buffer stays full after maxlen messages and every
+        new one looks like an overflow, forcing a history recovery on each poll.
+        # ponytail: a consumer that stops polling but keeps a cursor pins its senders'
+        # events until maxlen evicts them; drop stale consumers if that ever matters.
+        """
+        def acked_by_all(event: InboundDmEvent) -> bool:
+            positions = [c[event.sender_key] for c in all_cursors.values() if event.sender_key in c]
+            return bool(positions) and min(positions) >= event.message_id
+
+        self._events = deque(
+            [event for event in self._events if not acked_by_all(event)],
+            maxlen=self._events.maxlen,
+        )
+
     def list_pending(
         self,
         *,
         allowed_senders: list[AllowedDmSender],
         cursor_map: dict[str, int],
         limit: int,
+        deny_keys: frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         pending: list[dict[str, Any]] = []
         allowed_matches = {
@@ -245,6 +273,8 @@ class DmInboxBroker:
                 _normalize_peer(event.payload.get("sender_username")),
             }
             if not payload_match_keys & allowed_matches:
+                continue
+            if payload_match_keys & deny_keys:
                 continue
             if event.message_id <= cursor_map.get(event.sender_key, 0):
                 continue
@@ -513,16 +543,21 @@ def _check_auth(request: Request, api_token: str | None) -> str | None:
     The main API token is the operator token (any profile may be chosen). A token
     whose sha256 matches a profile's ``tokenSha256`` is pinned to that profile.
     """
+    auth = request.headers.get("Authorization", "")
+    has_bearer = auth.startswith("Bearer ")
+    token = auth[7:].strip() if has_bearer else ""
+    # The operator token is checked before the policy file is read, so a broken
+    # policy file never locks the operator out of /auth/qr (re-login).
+    if api_token and has_bearer and hmac.compare_digest(token, api_token):
+        return None
+    if not api_token and not has_bearer:
+        # TELEGRAM_BRIDGE_ALLOW_NO_TOKEN=1: no-auth mode stays no-auth even when profiles
+        # declare tokenSha256; such tokens only pin a profile for callers that send them.
+        return None
+    if not has_bearer:
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
     store = _policy_store
     profile_hashes = store.profile_token_hashes() if store is not None else {}
-    if not api_token and not profile_hashes:
-        return None
-    auth = request.headers.get("Authorization", "")
-    if not auth.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
-    token = auth[7:].strip()
-    if api_token and hmac.compare_digest(token, api_token):
-        return None
     digest = token_sha256(token)
     pinned: str | None = None
     for pid, expected in profile_hashes.items():
@@ -579,6 +614,13 @@ async def auth_middleware(request: Request, call_next):
     # Re-login replaces the whole Telegram session: operator token only, never a profile token.
     if request.state.pinned_profile and path.startswith("/auth/"):
         return JSONResponse(status_code=403, content={"detail": "Operator token required"})
+    if not path.startswith("/auth/") and _policy_store is not None:
+        # Every other endpoint resolves policy: answer 503 here instead of a 400/500 later.
+        # /auth/* stays reachable with a broken policy file so the operator can still re-login.
+        try:
+            _policy_store.resolve(None)
+        except ValueError:
+            return JSONResponse(status_code=503, content={"detail": "Policy unavailable"})
     if _EXTENDED_API_DISABLED and path not in CORE_API_PATHS:
         return JSONResponse(status_code=404, content={"detail": "Extended API disabled"})
     return await call_next(request)
@@ -597,7 +639,7 @@ def _check_send_idempotency(request: Request) -> tuple[str | None, Any]:
     # A profile token may omit the header, so prefer the profile the token is pinned to.
     profile = (
         getattr(request.state, "pinned_profile", None)
-        or request.headers.get("x-hermes-policy-profile")
+        or (request.headers.get("x-hermes-policy-profile") or "").strip()
         or ""
     )
     key = f"{request.url.path}|{profile}|{raw_key}"
@@ -846,7 +888,7 @@ def _source_entry_matches_policy(entry: dict, policy: dict) -> bool:
         for value in (policy.get("read_deny_chat_ids") or [])
         if _normalize_peer(value)
     }
-    for value in (entry.get("peer_id"), entry.get("username")):
+    for value in (entry.get("peer_key"), entry.get("peer_id"), entry.get("username")):
         normalized = _normalize_peer(value)
         if normalized and normalized in deny_keys:
             return False
@@ -855,7 +897,7 @@ def _source_entry_matches_policy(entry: dict, policy: dict) -> bool:
         allow_keys = {_normalize_peer(v) for v in allow}
         if "*" not in allow_keys:
             entry_keys = {
-                _normalize_peer(v) for v in (entry.get("peer_id"), entry.get("username"), entry.get("id"))
+                _normalize_peer(v) for v in (entry.get("peer_key"), entry.get("peer_id"), entry.get("username"), entry.get("id"))
             }
             entry_keys.discard("")
             if not (entry_keys & allow_keys):
@@ -903,13 +945,23 @@ def _resolve_dm_consumer_id(policy: dict) -> str:
     return str(profile).strip() if profile else "default"
 
 
+def _dm_deny_keys(policy: dict) -> frozenset[str]:
+    return frozenset(
+        key for key in (_normalize_peer(item) for item in (policy.get("read_deny_chat_ids") or [])) if key
+    )
+
+
 def _match_allowed_dm_sender(
     allowed_senders: list[AllowedDmSender],
     sender_id: str | int,
     sender_username: str | None = None,
+    *,
+    deny_keys: frozenset[str] = frozenset(),
 ) -> AllowedDmSender | None:
     sender_key = _normalize_peer(sender_id)
     username_key = _normalize_peer(sender_username)
+    if deny_keys and ({sender_key, username_key} & deny_keys):
+        return None
     return next(
         (
             sender
@@ -927,16 +979,17 @@ async def _resolve_allowed_dm_senders(bridge: BridgeClient, policy: dict) -> lis
             "DM inbox requires an explicit read allowlist with sender ids/usernames.",
             status_code=400,
         )
-    deny = {_normalize_peer(item) for item in (policy.get("read_deny_chat_ids") or [])}
+    deny = set(_dm_deny_keys(policy))
     if "*" in deny:
         return []
+    need_username = any(not key.lstrip("-").isdigit() for key in deny)
     senders: list[AllowedDmSender] = []
     seen_cursor_keys: set[str] = set()
     for value in allow:
         normalized = _normalize_peer(value)
         if normalized in {"", "*", "me"}:
             continue
-        identifiers = await get_resolved_peer_cache().resolve(bridge, value)
+        identifiers = await get_resolved_peer_cache().resolve(bridge, value, need_username=need_username)
         cursor_key = identifiers.get("id") or identifiers.get("peer")
         if not cursor_key or cursor_key in seen_cursor_keys:
             continue
@@ -1045,6 +1098,7 @@ async def _recover_dm_events(
     allowed_senders: list[AllowedDmSender],
     cursor_map: dict[str, int],
     limit: int,
+    deny_keys: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     recovered: list[dict[str, Any]] = []
     seen: set[tuple[str, int]] = set()
@@ -1063,9 +1117,15 @@ async def _recover_dm_events(
                 continue
             raise
         for message in messages:
-            sender_id = _normalize_peer(message.get("sender_id") or sender.cursor_key)
+            if message.get("sender_id") is None:
+                # Only private chats reach here, so a missing sender is the peer itself;
+                # the plugin acks by sender_id and would send "None" otherwise.
+                message = {**message, "sender_id": sender.cursor_key}
+            sender_id = _normalize_peer(message.get("sender_id"))
             if sender_id != _normalize_peer(sender.cursor_key):
                 continue  # e.g. a group member's message, not the DM sender's
+            if deny_keys and _normalize_peer(message.get("sender_username")) in deny_keys:
+                continue
             message_id = int(message.get("id") or 0)
             if not sender_id or message_id <= 0:
                 continue
@@ -2266,6 +2326,7 @@ async def poll_dm_inbox(request: Request, timeout_ms: int = 25000, limit: int = 
         cursor_map = cursor_store.get_consumer_cursors(consumer_id)
         broker = get_dm_broker()
         capped_limit = min(max(1, limit), 50)
+        deny_keys = _dm_deny_keys(policy)
 
         # An overflowed ring buffer means "there may be events we never handed
         # out", so history recovery has to run even if the buffer is not empty.
@@ -2274,6 +2335,7 @@ async def poll_dm_inbox(request: Request, timeout_ms: int = 25000, limit: int = 
             allowed_senders=allowed_senders,
             cursor_map=cursor_map,
             limit=capped_limit,
+            deny_keys=deny_keys,
         )
         if not events or overflowed:
             recovered = await _recover_dm_events(
@@ -2282,6 +2344,7 @@ async def poll_dm_inbox(request: Request, timeout_ms: int = 25000, limit: int = 
                 allowed_senders=allowed_senders,
                 cursor_map=cursor_map,
                 limit=capped_limit,
+                deny_keys=deny_keys,
             )
             events = _merge_dm_events(events, recovered, limit=capped_limit)
         if not events:
@@ -2291,6 +2354,7 @@ async def poll_dm_inbox(request: Request, timeout_ms: int = 25000, limit: int = 
                 allowed_senders=allowed_senders,
                 cursor_map=cursor_map,
                 limit=capped_limit,
+                deny_keys=deny_keys,
             )
         if events:
             events = await _enrich_dm_events_with_downloaded_media(
@@ -2316,13 +2380,16 @@ async def ack_dm_inbox(request: Request, body: AckDmInboxBody):
     try:
         policy = await resolve_request_policy(request)
         allowed_senders = await _resolve_allowed_dm_senders(bridge, policy)
-        allowed = _match_allowed_dm_sender(allowed_senders, body.sender_id, body.sender_username)
+        allowed = _match_allowed_dm_sender(
+            allowed_senders, body.sender_id, body.sender_username, deny_keys=_dm_deny_keys(policy)
+        )
         if allowed is None:
             raise HTTPException(status_code=403, detail="Ack is not allowed for this sender.")
 
         consumer_id = _resolve_dm_consumer_id(policy)
         cursor_store = get_dm_cursor_store()
         acknowledged = cursor_store.ack(consumer_id, allowed.cursor_key, body.message_id)
+        get_dm_broker().prune_acked(cursor_store.all_cursors())
         return {
             "ok": True,
             "consumer_id": consumer_id,
@@ -2346,7 +2413,9 @@ async def mark_dm_read(request: Request, body: AckDmInboxBody):
     try:
         policy = await resolve_request_policy(request)
         allowed_senders = await _resolve_allowed_dm_senders(bridge, policy)
-        allowed = _match_allowed_dm_sender(allowed_senders, body.sender_id, body.sender_username)
+        allowed = _match_allowed_dm_sender(
+            allowed_senders, body.sender_id, body.sender_username, deny_keys=_dm_deny_keys(policy)
+        )
         if allowed is None:
             raise HTTPException(status_code=403, detail="Read receipt is not allowed for this sender.")
 
@@ -2372,7 +2441,9 @@ async def send_dm_typing(request: Request, body: DmPeerBody):
     try:
         policy = await resolve_request_policy(request)
         allowed_senders = await _resolve_allowed_dm_senders(bridge, policy)
-        allowed = _match_allowed_dm_sender(allowed_senders, body.sender_id, body.sender_username)
+        allowed = _match_allowed_dm_sender(
+            allowed_senders, body.sender_id, body.sender_username, deny_keys=_dm_deny_keys(policy)
+        )
         if allowed is None:
             raise HTTPException(status_code=403, detail="Typing status is not allowed for this sender.")
 

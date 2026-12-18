@@ -1,7 +1,7 @@
 ---
 name: telegram-user-bridge-setup
 description: "Install hermes-tg-bridge so Hermes can talk through the user's own Telegram account: backend service, QR login, plugin, restart. Walks the user through the steps only they can do."
-version: 1.5.0
+version: 1.6.0
 author: OstaninKI
 license: MIT
 platforms: [linux]
@@ -42,7 +42,7 @@ Format:
 
 ```markdown
 # hermes-tg-bridge setup state
-skill_version: 1.5.0
+skill_version: 1.6.0
 updated: <ISO date>
 last_step_done: <0..8>
 hermes_user: <id -un>
@@ -174,10 +174,11 @@ sudo install -d -o root -g hermes-tg -m 0750 /etc/hermes-tg-bridge
 
 ## Step 4. Secrets and policy (root, no user action)
 
-Generate the token into a private file, never into chat output:
+Generate two tokens into private files, never into chat output: the operator token (QR login, maintenance) and a plugin token pinned to the `dm_inbox` profile, so Hermes cannot switch itself to a wider profile:
 
 ```bash
 umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > /tmp/tg-bridge-token
+umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > /tmp/tg-plugin-token
 ```
 
 Write `/etc/hermes-tg-bridge/secret.env` (`root:hermes-tg`, 0640) with these keys:
@@ -194,12 +195,15 @@ Write `/etc/hermes-tg-bridge/policy.json` (`root:hermes-tg`, 0640) with **all** 
 {
   "profiles": {
     "dm_inbox": {
+      "tokenSha256": "<sha256 of /tmp/tg-plugin-token>",
       "read":  { "allow": ["<all contacts...>"], "deny": [] },
       "write": { "allow": ["<all contacts...>", "<home channel>"], "deny": [] }
     }
   }
 }
 ```
+
+Fill `tokenSha256` with `python3 -c 'import hashlib; print(hashlib.sha256(open("/tmp/tg-plugin-token").read().strip().encode()).hexdigest())'`: it prints a hash, not the token. A profile token cannot call `/auth/*`; QR login below uses the operator token.
 
 Validate it with `python3 -m json.tool`. If the backend already runs (adding contacts later), apply it with `sudo systemctl restart hermes-tg-bridge`.
 
@@ -287,11 +291,11 @@ sudo usermod -aG hermes-tg-media "$(id -un)"        # (root) read inbound media;
 ```
 
 Add these to `$HH/.env`, replacing existing keys rather than duplicating them, and keep the file mode 0600:
-- `HERMES_TG_BRIDGE_API_TOKEN`: from `/tmp/tg-bridge-token`, written by redirection, never echoed;
+- `HERMES_TG_BRIDGE_API_TOKEN`: from `/tmp/tg-plugin-token` (the pinned plugin token, not the operator token), written by redirection, never echoed;
 - `HERMES_TG_ALLOWED_USERS`: all contacts, comma-separated;
 - `HERMES_TG_HOME_CHANNEL`: only if set.
 
-Then clean up with `rm -f /tmp/tg-bridge-token "$H"`.
+Then clean up with `rm -f /tmp/tg-bridge-token /tmp/tg-plugin-token "$H"`.
 
 **New profiles**, from the table: `hermes profile create <name> --no-credentials`, **without `--clone`**. A clone copies the user's memory, persona and every provider key in `.env`; a plain create without `--no-credentials` still copies the `.env` keys and the model. None of that may reach a contact's profile. The default profile's logins (`auth.json`) stay readable for any provider the new profile has not signed in to itself. Then give the empty profile only what it needs to answer:
 - **Model:** use Hermes' own command for a profile's model if it has one (`hermes -p <name> ...`). Otherwise copy only the model/provider section of `~/.hermes/config.yaml` into `~/.hermes/profiles/<name>/config.yaml`.

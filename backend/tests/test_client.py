@@ -901,6 +901,35 @@ class TestBridgeClient(unittest.IsolatedAsyncioTestCase):
 
         self.mock_tg.download_media.assert_awaited_once_with(tg_message, file=str((download_root / "downloads").resolve()))
 
+    async def test_download_media_respects_the_media_size_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict("os.environ", {"TELEGRAM_DM_MEDIA_MAX_BYTES": "100"}):
+            bridge = self.create_bridge(
+                allow_chat_ids=["42"], write_allow_chat_ids=["me", "42"], media_download_root=tmpdir
+            )
+            self.mock_tg.get_entity.return_value = SimpleNamespace(id=42, username="allowed")
+            self.mock_tg.get_messages.return_value = SimpleNamespace(
+                id=71, media=SimpleNamespace(), file=SimpleNamespace(size=101, mime_type=None, name=None)
+            )
+            with self.assertRaises(BridgeValidationError):
+                await bridge.download_media("42", 71)
+            self.mock_tg.download_media.assert_not_awaited()
+
+            # Unknown size up front: the file on disk is checked and removed.
+            self.mock_tg.get_messages.return_value = SimpleNamespace(
+                id=72, media=SimpleNamespace(), file=SimpleNamespace(size=None, mime_type=None, name=None)
+            )
+            target = Path(tmpdir) / "downloads" / "big.bin"
+
+            async def fake_download(message, file):
+                Path(file).parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"x" * 101)
+                return str(target)
+
+            self.mock_tg.download_media.side_effect = fake_download
+            with self.assertRaises(BridgeValidationError):
+                await bridge.download_media("42", 72)
+            self.assertFalse(target.exists())
+
     async def test_download_media_cannot_overwrite_inbox_files_in_media_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             download_root = Path(tmpdir)

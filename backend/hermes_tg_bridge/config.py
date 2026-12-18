@@ -274,12 +274,16 @@ class PolicyStore:
             self._mtime_ns = None
             raise ValueError(f"Policy file {self._path} does not exist")
 
-        stat = self._path.stat()
-        if self._mtime_ns == stat.st_mtime_ns:
-            return self._cache
-
         try:
-            data = json.loads(self._path.read_text(encoding="utf-8"))
+            stat = self._path.stat()
+            if self._mtime_ns == stat.st_mtime_ns:
+                return self._cache
+            raw = self._path.read_text(encoding="utf-8")
+        except OSError as exc:
+            # Vanished between exists() and stat(), or unreadable: same fail-closed path.
+            raise ValueError(f"Policy file {self._path} is unavailable: {exc.strerror or exc}") from exc
+        try:
+            data = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise ValueError(f"Policy file {self._path} contains invalid JSON: {exc.msg}") from exc
         if not isinstance(data, dict):

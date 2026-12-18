@@ -293,6 +293,13 @@ class DmCursorStore(JsonStateStore):
             if isinstance(value, (int, float))
         }
 
+    def all_cursors(self) -> dict[str, dict[str, int]]:
+        """Every consumer's cursors: consumer_id -> sender_key -> acked message id."""
+        consumers = self.load().get("consumers", {})
+        if not isinstance(consumers, dict):
+            return {}
+        return {str(cid): self.get_consumer_cursors(str(cid)) for cid in consumers}
+
     def has_cursor(self, consumer_id: str, sender_key: str) -> bool:
         """Whether this consumer has ever recorded a position for this sender.
 
