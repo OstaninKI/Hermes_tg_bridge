@@ -14,7 +14,7 @@ Connects Hermes to a live Telegram user account through the `hermes-tg-bridge` b
 ## Environment variables
 
 - `HERMES_TG_BRIDGE_URL`: backend URL, default `http://127.0.0.1:8765`;
-- `HERMES_TG_BRIDGE_API_TOKEN`: bearer token for the backend (required);
+- `HERMES_TG_BRIDGE_API_TOKEN`: bearer token for the backend (required); use the profile's own token (`tokenSha256` in the backend policy), not the operator token;
 - `HERMES_TG_POLICY_PROFILE`: backend policy profile, default `dm_inbox`;
 - `HERMES_TG_ALLOWED_USERS`: comma-separated Telegram ids/usernames allowed to reach the agent; unset means no narrowing, set but empty means no one;
 - `HERMES_TG_ALLOW_ALL_USERS`: `true`/`false`, default `false`;

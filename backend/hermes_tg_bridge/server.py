@@ -591,7 +591,12 @@ def _check_send_idempotency(request: Request) -> tuple[str | None, Any]:
         return None, _MISSING
     # Scope the key to endpoint and policy profile so one client key cannot replay
     # another endpoint's (or another profile's) cached response.
-    profile = request.headers.get("x-hermes-policy-profile") or ""
+    # A profile token may omit the header, so prefer the profile the token is pinned to.
+    profile = (
+        getattr(request.state, "pinned_profile", None)
+        or request.headers.get("x-hermes-policy-profile")
+        or ""
+    )
     key = f"{request.url.path}|{profile}|{raw_key}"
     hit, cached = _idempotency_cache.get(key)
     if hit:

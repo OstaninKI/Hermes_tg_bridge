@@ -309,10 +309,13 @@ class TestReactionRateLimitAndIdempotencyScope(unittest.IsolatedAsyncioTestCase)
         from unittest.mock import Mock
         from hermes_tg_bridge.server import _check_send_idempotency, _idempotency_cache
 
-        def req(path, profile):
+        def req(path, profile, pinned=None):
             r = Mock()
             r.url.path = path
-            hdrs = {"Idempotency-Key": "k", "x-hermes-policy-profile": profile}
+            r.state.pinned_profile = pinned
+            hdrs = {"Idempotency-Key": "k"}
+            if profile is not None:
+                hdrs["x-hermes-policy-profile"] = profile
             r.headers.get = lambda name, default=None: hdrs.get(name, default)
             return r
 
@@ -321,4 +324,8 @@ class TestReactionRateLimitAndIdempotencyScope(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(_check_send_idempotency(req("/send_message", "p1"))[1], {"ok": 1})
         self.assertEqual(_check_send_idempotency(req("/send_message", "p2"))[0] == key, False)
         self.assertNotEqual(_check_send_idempotency(req("/send_file", "p1"))[1], {"ok": 1})
+        # Profile tokens may omit the header: the pinned profile still separates cache entries.
+        pinned_key, _ = _check_send_idempotency(req("/send_message", None, pinned="p1"))
+        self.assertEqual(pinned_key, key)
+        self.assertNotEqual(_check_send_idempotency(req("/send_message", None, pinned="p2"))[0], key)
 

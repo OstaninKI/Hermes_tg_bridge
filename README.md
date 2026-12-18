@@ -139,7 +139,7 @@ Copy [deploy/policy.json.example](deploy/policy.json.example) to `/etc/hermes-tg
 
 If `TELEGRAM_POLICY_PATH` is set but the file does not exist, the backend refuses requests (fail closed) instead of running without restrictions.
 
-To bind a client to one profile, add `"tokenSha256": "<sha256 hex of a token>"` to that profile (`printf %s "$TOKEN" | shasum -a 256`). Such a token authenticates only as that profile: a request without `X-Hermes-Policy-Profile` uses it, and naming another profile returns 403. `TELEGRAM_BRIDGE_API_TOKEN` stays the operator token and may pick any profile. Without any `tokenSha256` nothing changes.
+To bind a client to one profile, add `"tokenSha256": "<sha256 hex of a token>"` to that profile (`printf %s "$TOKEN" | shasum -a 256`). Such a token authenticates only as that profile: a request without `X-Hermes-Policy-Profile` uses it, and naming another profile returns 403. `TELEGRAM_BRIDGE_API_TOKEN` stays the operator token and may pick any profile. Without any `tokenSha256` nothing changes. Give each Hermes profile its own token in `HERMES_TG_BRIDGE_API_TOKEN` rather than the operator token, so an agent cannot switch itself to a wider profile.
 
 ### 4. Start the backend
 
@@ -226,7 +226,8 @@ Environment variables override `gateway.platforms.telegram_user.extra` in Hermes
 | `HERMES_TG_BRIDGE_API_TOKEN` | — (required) | Bearer token, same as the backend's `TELEGRAM_BRIDGE_API_TOKEN` |
 | `HERMES_TG_BRIDGE_URL` | `http://127.0.0.1:8765` | Backend URL |
 | `HERMES_TG_POLICY_PROFILE` | `dm_inbox` | Backend policy profile |
-| `HERMES_TG_ALLOWED_USERS` | — | Comma-separated ids/usernames Hermes accepts (also Hermes' own user allowlist) |
+| `HERMES_TG_ALLOWED_USERS` | — | Comma-separated ids/usernames Hermes accepts (also Hermes' own user allowlist). Unset: whoever the backend policy allows. Set but empty means no one |
+| `HERMES_TG_MEDIA_ROOT` | `/var/lib/hermes-tg-bridge-media` | The plugin only attaches inbound media files under this directory; keep it equal to the backend's `TELEGRAM_DM_MEDIA_PATH` |
 | `HERMES_TG_ALLOW_ALL_USERS` | `false` | Accept every sender the backend lets through (dev only) |
 | `HERMES_TG_WRITE_TO` | same as `HERMES_TG_ALLOWED_USERS` | Comma-separated ids/usernames the plugin asks the backend to allow sends to. Set but empty means no one |
 | `HERMES_TG_DENY_FROM` | — | Comma-separated ids/usernames whose DMs the backend must not deliver |
