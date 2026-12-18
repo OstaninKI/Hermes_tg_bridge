@@ -33,7 +33,11 @@ def write_session_string(path: str | None, session_string: str) -> None:
         return
     output_path = Path(path).expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(f"{session_string}\n", encoding="utf-8")
+    # The session string is full access to the account: owner-only, even if the file pre-existed.
+    fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        os.fchmod(f.fileno(), 0o600)
+        f.write(f"{session_string}\n")
 
 
 def main(
