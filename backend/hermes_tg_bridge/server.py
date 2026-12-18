@@ -3,7 +3,6 @@
 import asyncio
 import hmac
 import logging
-import math
 import mimetypes
 import os
 import re
@@ -25,6 +24,7 @@ from hermes_tg_bridge.client import (
     BridgeValidationError,
     _normalize_peer,
     _serialize_message,
+    _split_text,
 )
 from hermes_tg_bridge.config import (
     PolicyStore,
@@ -187,7 +187,8 @@ class DmInboxBroker:
         # Set when the ring buffer drops an event that was never handed out, so a
         # poller knows its in-memory view is incomplete and must fall back to
         # reading history from Telegram instead of trusting an empty result.
-        self._dropped_unseen = False
+        self._overflow_seq = 0
+        self._overflow_seen: dict[str, int] = {}
 
     async def push(self, payload: dict[str, Any]) -> None:
         sender_id = payload.get("sender_id")
@@ -197,14 +198,18 @@ class DmInboxBroker:
             return
         async with self._condition:
             if self._events.maxlen is not None and len(self._events) >= self._events.maxlen:
-                self._dropped_unseen = True
+                self._overflow_seq += 1
             self._events.append(InboundDmEvent(sender_key=sender_key, message_id=message_id, payload=payload))
             self._condition.notify_all()
 
-    def take_dropped_flag(self) -> bool:
-        """Read and clear the "buffer overflowed" marker."""
-        dropped = self._dropped_unseen
-        self._dropped_unseen = False
+    def take_dropped_flag(self, consumer_id: str = "default") -> bool:
+        """Read and clear the "buffer overflowed" marker for one consumer.
+
+        Each consumer tracks overflows independently, so one consumer reading the
+        marker does not hide the overflow from the others.
+        """
+        dropped = self._overflow_seq > self._overflow_seen.get(consumer_id, 0)
+        self._overflow_seen[consumer_id] = self._overflow_seq
         return dropped
 
     async def wait_for_new_events(self, timeout_sec: float) -> None:
@@ -246,16 +251,6 @@ class DmInboxBroker:
                 break
         pending.sort(key=lambda item: (int(item.get("date_unix", 0)), int(item.get("id", 0))))
         return pending
-
-    def prune_acked(self, cursor_map: dict[str, int]) -> None:
-        self._events = deque(
-            [
-                event
-                for event in self._events
-                if event.message_id > cursor_map.get(event.sender_key, 0)
-            ],
-            maxlen=self._events.maxlen,
-        )
 
 
 class IdempotencyCache:
@@ -568,9 +563,13 @@ _MISSING = object()
 
 def _check_send_idempotency(request: Request) -> tuple[str | None, Any]:
     """Return (key, cached_response). cached_response is _MISSING unless a cache hit occurred."""
-    key = request.headers.get("Idempotency-Key")
-    if not key:
+    raw_key = request.headers.get("Idempotency-Key")
+    if not raw_key:
         return None, _MISSING
+    # Scope the key to endpoint and policy profile so one client key cannot replay
+    # another endpoint's (or another profile's) cached response.
+    profile = request.headers.get("x-hermes-policy-profile") or ""
+    key = f"{request.url.path}|{profile}|{raw_key}"
     hit, cached = _idempotency_cache.get(key)
     if hit:
         return key, cached
@@ -579,7 +578,7 @@ def _check_send_idempotency(request: Request) -> tuple[str | None, Any]:
 
 def _text_send_cost(text: str) -> int:
     """How many Telegram messages a body of text will be split into."""
-    return max(1, math.ceil(len(text or "") / MAX_MESSAGE_LENGTH))
+    return max(1, len(_split_text(text or "", MAX_MESSAGE_LENGTH)))
 
 
 def _check_send_rate_limit(cost: int = 1) -> None:
@@ -879,6 +878,9 @@ async def _resolve_allowed_dm_senders(bridge: BridgeClient, policy: dict) -> lis
             "DM inbox requires an explicit read allowlist with sender ids/usernames.",
             status_code=400,
         )
+    deny = {_normalize_peer(item) for item in (policy.get("read_deny_chat_ids") or [])}
+    if "*" in deny:
+        return []
     senders: list[AllowedDmSender] = []
     seen_cursor_keys: set[str] = set()
     for value in allow:
@@ -894,6 +896,8 @@ async def _resolve_allowed_dm_senders(bridge: BridgeClient, policy: dict) -> lis
             for item in (identifiers.get("id"), identifiers.get("username"), identifiers.get("peer"))
             if item
         )
+        if deny and (deny & {_normalize_peer(item) for item in match_keys}):
+            continue
         senders.append(
             AllowedDmSender(
                 peer_ref=str(value),
@@ -902,7 +906,7 @@ async def _resolve_allowed_dm_senders(bridge: BridgeClient, policy: dict) -> lis
             )
         )
         seen_cursor_keys.add(cursor_key)
-    if not senders:
+    if not senders and not deny:
         raise BridgeError(
             "DM inbox requires at least one explicit allowed sender.",
             status_code=400,
@@ -1011,6 +1015,8 @@ async def _recover_dm_events(
             raise
         for message in messages:
             sender_id = _normalize_peer(message.get("sender_id") or sender.cursor_key)
+            if sender_id != _normalize_peer(sender.cursor_key):
+                continue  # e.g. a group member's message, not the DM sender's
             message_id = int(message.get("id") or 0)
             if not sender_id or message_id <= 0:
                 continue
@@ -1395,6 +1401,7 @@ async def edit_message(request: Request, body: EditMessageBody):
 
 @app.post("/delete_message")
 async def delete_message(request: Request, body: DeleteMessageBody):
+    _check_send_rate_limit()
     bridge = get_bridge()
     try:
         overrides = await resolve_request_policy(request)
@@ -2111,6 +2118,7 @@ async def pinned_messages(request: Request, peer: str | int, limit: int = 20):
 
 @app.post("/send_reaction")
 async def send_reaction(request: Request, body: ReactionBody):
+    _check_send_rate_limit()
     bridge = get_bridge()
     try:
         overrides = await resolve_request_policy(request)
@@ -2133,6 +2141,7 @@ async def send_reaction(request: Request, body: ReactionBody):
 
 @app.post("/remove_reaction")
 async def remove_reaction(request: Request, body: ReactionDeleteBody):
+    _check_send_rate_limit()
     bridge = get_bridge()
     try:
         overrides = await resolve_request_policy(request)
@@ -2190,8 +2199,12 @@ async def leave_chat(request: Request, body: LeaveChatBody):
 async def poll_dm_inbox(request: Request, timeout_ms: int = 25000, limit: int = 10):
     bridge = get_bridge()
     try:
+        timeout_ms = min(max(0, timeout_ms), 60_000)
         policy = await resolve_request_policy(request)
         allowed_senders = await _resolve_allowed_dm_senders(bridge, policy)
+        if not allowed_senders:
+            # Everything is denied by read.deny: nothing to deliver.
+            return {"events": [], "consumer_id": _resolve_dm_consumer_id(policy)}
         consumer_id = _resolve_dm_consumer_id(policy)
         cursor_store = get_dm_cursor_store()
         await _seed_dm_cursors(
@@ -2207,7 +2220,7 @@ async def poll_dm_inbox(request: Request, timeout_ms: int = 25000, limit: int = 
 
         # An overflowed ring buffer means "there may be events we never handed
         # out", so history recovery has to run even if the buffer is not empty.
-        overflowed = broker.take_dropped_flag()
+        overflowed = broker.take_dropped_flag(consumer_id)
         events = broker.list_pending(
             allowed_senders=allowed_senders,
             cursor_map=cursor_map,
@@ -2261,7 +2274,6 @@ async def ack_dm_inbox(request: Request, body: AckDmInboxBody):
         consumer_id = _resolve_dm_consumer_id(policy)
         cursor_store = get_dm_cursor_store()
         acknowledged = cursor_store.ack(consumer_id, allowed.cursor_key, body.message_id)
-        get_dm_broker().prune_acked(cursor_store.get_consumer_cursors(consumer_id))
         return {
             "ok": True,
             "consumer_id": consumer_id,
@@ -2356,7 +2368,7 @@ async def list_sources(request: Request, refresh: bool = False):
 async def sync_sources(request: Request, body: SyncSourcesBody):
     try:
         policy = await resolve_request_policy(request)
-        data = await _sync_sources_inventory(force=True, limit=body.limit)
+        data = await _sync_sources_inventory(force=True, limit=min(body.limit, 500) if body.limit else body.limit)
         dialogs = get_sources_store().list_dialogs(
             include_types=policy.get("sources_include_types"),
             exclude_peers=policy.get("sources_exclude_peers"),
@@ -2538,7 +2550,7 @@ async def auth_qr_status():
 @app.post("/auth/qr/2fa")
 async def auth_qr_2fa(body: _QrPasswordBody):
     """Submit the 2FA password after the QR has been scanned."""
-    from hermes_tg_bridge.auth_qr import QrState
+    from hermes_tg_bridge.auth_qr import QR_MAX_PASSWORD_ATTEMPTS, QrState
 
     if _qr_auth_ctx is None:
         raise HTTPException(status_code=404, detail="No QR auth in progress.")
@@ -2547,8 +2559,14 @@ async def auth_qr_2fa(body: _QrPasswordBody):
             status_code=409,
             detail=f"Not awaiting 2FA password; current state: {_qr_auth_ctx.state}",
         )
+    if _qr_auth_ctx.password_attempts >= QR_MAX_PASSWORD_ATTEMPTS:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many 2FA attempts; start a new QR login with POST /auth/qr/start.",
+        )
     try:
         _qr_auth_ctx._password_queue.put_nowait(body.password)
     except asyncio.QueueFull:
         raise HTTPException(status_code=409, detail="Password already submitted; wait for current attempt.")
+    _qr_auth_ctx.password_attempts += 1
     return {"status": "accepted"}

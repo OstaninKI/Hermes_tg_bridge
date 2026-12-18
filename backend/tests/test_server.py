@@ -527,6 +527,15 @@ class TestQrEndpoints(unittest.IsolatedAsyncioTestCase):
                 await auth_qr_2fa(body)
             self.assertEqual(cm.exception.status_code, 409)
 
+    async def test_auth_qr_2fa_attempts_are_capped_with_429(self):
+        ctx = QrAuthContext()
+        ctx.state = QrState.AWAITING_PASSWORD
+        ctx.password_attempts = 5
+        with patch("hermes_tg_bridge.server._qr_auth_ctx", ctx):
+            with self.assertRaises(HTTPException) as cm:
+                await auth_qr_2fa(_QrPasswordBody(password="pw"))
+            self.assertEqual(cm.exception.status_code, 429)
+
     async def test_auth_qr_2fa_double_submit_raises_409(self):
         ctx = QrAuthContext()
         ctx.state = QrState.AWAITING_PASSWORD

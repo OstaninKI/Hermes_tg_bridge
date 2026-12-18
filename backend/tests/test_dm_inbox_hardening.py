@@ -239,3 +239,86 @@ class TestInboundDmPremiumFlag(unittest.IsolatedAsyncioTestCase):
             await server._on_new_dm(event)
         self.assertIs(serialize.call_args.kwargs["premium"], True)
         broker.push.assert_awaited_once()
+
+
+@unittest.skipIf(DmInboxBroker is None, "fastapi is not installed in this test environment")
+class TestSharedBrokerConsumers(unittest.IsolatedAsyncioTestCase):
+    async def test_overflow_flag_is_per_consumer_and_events_are_kept(self) -> None:
+        broker = DmInboxBroker(max_events=2)
+        for message_id in (1, 2, 3):
+            await broker.push({"sender_id": "123", "id": message_id})
+        self.assertTrue(broker.take_dropped_flag("a"))
+        self.assertTrue(broker.take_dropped_flag("b"))
+        self.assertFalse(broker.take_dropped_flag("a"))
+        self.assertFalse(hasattr(broker, "prune_acked"))
+        pending = broker.list_pending(allowed_senders=[_sender("123")], cursor_map={"123": 2}, limit=10)
+        self.assertEqual([e["id"] for e in pending], [3])
+        other = broker.list_pending(allowed_senders=[_sender("123")], cursor_map={}, limit=10)
+        self.assertEqual([e["id"] for e in other], [2, 3])
+
+
+@unittest.skipIf(DmInboxBroker is None, "fastapi is not installed in this test environment")
+class TestDenyAndRecovery(unittest.IsolatedAsyncioTestCase):
+    async def test_read_deny_removes_allowed_dm_sender(self) -> None:
+        from hermes_tg_bridge.server import _resolve_allowed_dm_senders
+
+        class Cache:
+            async def resolve(self, bridge, value):
+                return {"id": str(value), "username": f"u{value}", "peer": str(value)}
+
+        policy = {"read_allow_chat_ids": ["1", "2"], "read_deny_chat_ids": ["u2"]}
+        with patch("hermes_tg_bridge.server.get_resolved_peer_cache", return_value=Cache()):
+            senders = await _resolve_allowed_dm_senders(AsyncMock(), policy)
+            self.assertEqual([s.cursor_key for s in senders], ["1"])
+            policy["read_deny_chat_ids"] = ["*"]
+            self.assertEqual(await _resolve_allowed_dm_senders(AsyncMock(), policy), [])
+
+    async def test_recovery_drops_messages_from_other_senders(self) -> None:
+        from hermes_tg_bridge.server import _recover_dm_events
+
+        bridge = AsyncMock()
+        bridge.get_incoming_direct_messages.return_value = [
+            {"id": 5, "sender_id": "123", "date_unix": 1},
+            {"id": 6, "sender_id": "999", "date_unix": 2},
+        ]
+        out = await _recover_dm_events(
+            bridge=bridge, policy={}, allowed_senders=[_sender("123")], cursor_map={}, limit=10
+        )
+        self.assertEqual([m["id"] for m in out], [5])
+
+    def test_cost_uses_the_clients_splitter(self) -> None:
+        text = ("a" * 4000 + "\n\n") * 2
+        self.assertEqual(_text_send_cost(text), 2)
+
+
+@unittest.skipIf(DmInboxBroker is None, "fastapi is not installed in this test environment")
+class TestReactionRateLimitAndIdempotencyScope(unittest.IsolatedAsyncioTestCase):
+    async def test_reaction_and_delete_hit_rate_limit(self) -> None:
+        from fastapi import HTTPException
+        from hermes_tg_bridge.server import delete_message, remove_reaction, send_reaction
+
+        limiter = SendRateLimiter(max_per_min=1)
+        limiter.check()
+        with patch("hermes_tg_bridge.server._send_rate_limiter", limiter):
+            for fn in (send_reaction, remove_reaction, delete_message):
+                with self.assertRaises(HTTPException) as ctx:
+                    await fn(None, None)
+                self.assertEqual(ctx.exception.status_code, 429)
+
+    def test_idempotency_key_scoped_by_path_and_profile(self) -> None:
+        from unittest.mock import Mock
+        from hermes_tg_bridge.server import _check_send_idempotency, _idempotency_cache
+
+        def req(path, profile):
+            r = Mock()
+            r.url.path = path
+            hdrs = {"Idempotency-Key": "k", "x-hermes-policy-profile": profile}
+            r.headers.get = lambda name, default=None: hdrs.get(name, default)
+            return r
+
+        key, _ = _check_send_idempotency(req("/send_message", "p1"))
+        _idempotency_cache.put(key, {"ok": 1})
+        self.assertEqual(_check_send_idempotency(req("/send_message", "p1"))[1], {"ok": 1})
+        self.assertEqual(_check_send_idempotency(req("/send_message", "p2"))[0] == key, False)
+        self.assertNotEqual(_check_send_idempotency(req("/send_file", "p1"))[1], {"ok": 1})
+

@@ -35,6 +35,8 @@ logger = logging.getLogger(__name__)
 # ponytail: how long to wait for the 2FA password after a QR scan before giving up
 # and letting the caller close the Telethon connection (avoids a task hanging forever).
 QR_PASSWORD_TIMEOUT_SECONDS = float(os.environ.get("HERMES_QR_PASSWORD_TIMEOUT", "180"))
+# Max 2FA passwords accepted per QR login before further attempts get 429.
+QR_MAX_PASSWORD_ATTEMPTS = 5
 
 
 # ---------------------------------------------------------------------------
@@ -59,6 +61,8 @@ class QrAuthContext:
     qr_png_b64: str = ""
     qr_ascii: str = ""
     error: str | None = None
+    # 2FA passwords submitted so far; capped by QR_MAX_PASSWORD_ATTEMPTS
+    password_attempts: int = 0
 
     # asyncio primitives – always instantiated inside a running event loop
     _password_queue: asyncio.Queue[str] = field(
@@ -226,10 +230,13 @@ async def _standalone_serve(ctx: QrAuthContext, host: str, port: int) -> None:
                 status_code=409,
                 detail=f"Not awaiting password; current state: {ctx.state}",
             )
+        if ctx.password_attempts >= QR_MAX_PASSWORD_ATTEMPTS:
+            raise HTTPException(status_code=429, detail="Too many password attempts")
         try:
             ctx._password_queue.put_nowait(body.password)
         except asyncio.QueueFull:
             raise HTTPException(status_code=409, detail="Password already submitted")
+        ctx.password_attempts += 1
         return {"status": "accepted"}
 
     config = uvicorn.Config(mini_app, host=host, port=port, log_level="warning")
