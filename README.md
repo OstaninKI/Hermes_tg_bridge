@@ -139,7 +139,7 @@ Copy [deploy/policy.json.example](deploy/policy.json.example) to `/etc/hermes-tg
 
 If `TELEGRAM_POLICY_PATH` is set but the file does not exist, the backend refuses requests (fail closed) instead of running without restrictions.
 
-To bind a client to one profile, add `"tokenSha256": "<sha256 hex of a token>"` to that profile (`printf %s "$TOKEN" | shasum -a 256`). Such a token authenticates only as that profile: a request without `X-Hermes-Policy-Profile` uses it, and naming another profile returns 403. `TELEGRAM_BRIDGE_API_TOKEN` stays the operator token and may pick any profile. Without any `tokenSha256` nothing changes. Give each Hermes profile its own token in `HERMES_TG_BRIDGE_API_TOKEN` rather than the operator token, so an agent cannot switch itself to a wider profile.
+To bind a client to one profile, add `"tokenSha256": "<sha256 hex of a token>"` to that profile (`printf %s "$TOKEN" | shasum -a 256`). Such a token authenticates only as that profile: a request without `X-Hermes-Policy-Profile` uses it, and naming another profile returns 403. Profile tokens cannot use `/auth/*` (re-login); only the operator token can. `TELEGRAM_BRIDGE_API_TOKEN` stays the operator token and may pick any profile. Without any `tokenSha256` nothing changes. Give each Hermes profile its own token in `HERMES_TG_BRIDGE_API_TOKEN` rather than the operator token, so an agent cannot switch itself to a wider profile.
 
 ### 4. Start the backend
 

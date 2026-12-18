@@ -576,6 +576,9 @@ async def auth_middleware(request: Request, call_next):
     except ValueError:
         # Policy file unreadable or missing: fail closed.
         return JSONResponse(status_code=503, content={"detail": "Policy unavailable"})
+    # Re-login replaces the whole Telegram session: operator token only, never a profile token.
+    if request.state.pinned_profile and path.startswith("/auth/"):
+        return JSONResponse(status_code=403, content={"detail": "Operator token required"})
     if _EXTENDED_API_DISABLED and path not in CORE_API_PATHS:
         return JSONResponse(status_code=404, content={"detail": "Extended API disabled"})
     return await call_next(request)

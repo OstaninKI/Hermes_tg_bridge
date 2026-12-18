@@ -186,3 +186,11 @@ class TestProfileTokenBinding(unittest.TestCase):
         self.assertEqual(client.get("/me", headers={"Authorization": "Bearer wrong"}).status_code, 401)
         operator = {"Authorization": "Bearer secret-token", "X-Hermes-Policy-Profile": "other"}
         self.assertNotEqual(client.get("/me", headers=operator).status_code, 403)
+
+    def test_profile_token_cannot_reach_auth_endpoints(self) -> None:
+        client, _ = self._setup()
+        h = {"Authorization": "Bearer profile-tok"}
+        for path in ("/auth/qr", "/auth/qr/status"):
+            self.assertEqual(client.get(path, headers=h).status_code, 403)
+        for path in ("/auth/qr/start", "/auth/qr/2fa"):
+            self.assertEqual(client.post(path, headers=h, json={}).status_code, 403)
