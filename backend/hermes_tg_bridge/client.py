@@ -1030,7 +1030,26 @@ class BridgeClient:
         return entity, candidate_keys
 
     async def _delay_before_write(self, policy: BridgePolicy) -> None:
-        await asyncio.sleep(self._get_delay(policy))
+        """Called with _send_lock held; sleeps with it released.
+
+        The reply delay is client-chosen (up to MAX_REPLY_DELAY_SEC), so sleeping under the
+        shared lock would let any token stall every other profile's sends for a minute.
+        """
+        self._send_lock.release()
+        try:
+            await asyncio.sleep(self._get_delay(policy))
+        finally:
+            # The caller's `async with` releases the lock again, so it must be held here
+            # even if this task is cancelled while waiting for it.
+            cancelled = False
+            while True:
+                try:
+                    await self._send_lock.acquire()
+                    break
+                except asyncio.CancelledError:
+                    cancelled = True
+            if cancelled:
+                raise asyncio.CancelledError
         if not await self.ensure_connected():
             raise BridgeUnavailableError("Telegram bridge is not connected.")
 

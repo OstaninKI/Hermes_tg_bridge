@@ -26,7 +26,7 @@ Connects Hermes to a live Telegram user account through the `hermes-tg-bridge` b
 - `HERMES_TG_TYPING_WHILE_REPLYING`: `true`/`false`, default `true`;
 - `HERMES_TG_POLL_TIMEOUT_MS`: default `25000`;
 - `HERMES_TG_POLL_INTERVAL_MS`: default `1500`;
-- `HERMES_TG_MEDIA_ROOT`: directory the adapter accepts inbound media files from. Unset, it accepts the two backend defaults, `/var/lib/hermes-tg-bridge-media` and `~/.hermes/telethon/dm_inbox_media`; set it when the backend's `TELEGRAM_DM_MEDIA_PATH` is elsewhere. Paths outside it are skipped with a warning.
+- `HERMES_TG_MEDIA_ROOT`: directory the adapter accepts inbound media files from. Unset, it accepts only `/var/lib/hermes-tg-bridge-media` (owned by the backend); set it when the backend's `TELEGRAM_DM_MEDIA_PATH` is elsewhere, including a same-user local run (`~/.hermes/telethon/dm_inbox_media`). Paths outside it are skipped with a warning.
 
 `gateway.platforms.telegram_user.extra` in `config.yaml` can provide the same settings as fallbacks; env vars win.
 

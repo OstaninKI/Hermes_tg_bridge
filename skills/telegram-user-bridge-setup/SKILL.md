@@ -1,7 +1,7 @@
 ---
 name: telegram-user-bridge-setup
 description: "Install hermes-tg-bridge so Hermes can talk through the user's own Telegram account: backend service, QR login, plugin, restart. Walks the user through the steps only they can do."
-version: 1.6.0
+version: 1.6.1
 author: OstaninKI
 license: MIT
 platforms: [linux]
@@ -27,7 +27,7 @@ You are installing [hermes-tg-bridge](https://github.com/OstaninKI/Hermes_tg_bri
 - **Talk to the user in their language.** The quoted prompts below are templates; translate them.
 - **Keep a state file and resume from it.** This install spans several restarts, and you lose your context and shell variables on each one. See [State file](#state-file).
 - **Never guess which Hermes profile answers whom.** Ask in step 1. A contact without a route lands in the default profile, the one that usually runs the user's bot.
-- **Never give contacts more tools than the user chose.** Without an explicit `platform_toolsets.telegram_user`, a profile hands every contact its full toolset: the terminal, files, browser and MCP servers. Profiles are not sandboxes, so a contact with a terminal can read the user's own `~/.hermes`. A "must not do" line in `SOUL.md` is a wish, not a limit: the access list is the limit.
+- **Never give contacts more tools than the user chose.** Without an explicit `platform_toolsets.telegram_user`, a profile hands every contact its full toolset: the terminal, files, browser and MCP servers. Profiles are not sandboxes, so a contact with a terminal can read the user's own `~/.hermes`. A "must not do" line in `SOUL.md` is a wish, not a limit: the access list is the limit. The plugin's pinned token is no limit either for a profile with the terminal: with passwordless sudo it can read the operator token from `secret.env`. At the end, tell the user so, and suggest dropping passwordless sudo if any contact-facing profile keeps the terminal.
 
 ## State file
 
@@ -42,7 +42,7 @@ Format:
 
 ```markdown
 # hermes-tg-bridge setup state
-skill_version: 1.6.0
+skill_version: 1.6.1
 updated: <ISO date>
 last_step_done: <0..8>
 hermes_user: <id -un>

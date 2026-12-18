@@ -1,6 +1,7 @@
 """Regression tests for the DM inbox hardening: cursor seeding, buffer overflow,
 media retention, and the extended-API gate."""
 
+import asyncio
 import time
 import unittest
 from pathlib import Path
@@ -262,7 +263,7 @@ class TestDenyAndRecovery(unittest.IsolatedAsyncioTestCase):
         from hermes_tg_bridge.server import _resolve_allowed_dm_senders
 
         class Cache:
-            async def resolve(self, bridge, value, need_username=False):
+            async def resolve(self, bridge, value):
                 return {"id": str(value), "username": f"u{value}", "peer": str(value)}
 
         policy = {"read_allow_chat_ids": ["1", "2"], "read_deny_chat_ids": ["u2"]}
@@ -296,13 +297,36 @@ class TestReactionRateLimitAndIdempotencyScope(unittest.IsolatedAsyncioTestCase)
         from fastapi import HTTPException
         from hermes_tg_bridge.server import delete_message, remove_reaction, send_reaction
 
+        from types import SimpleNamespace
+
+        operator = SimpleNamespace(state=SimpleNamespace(pinned_profile=None))
         limiter = SendRateLimiter(max_per_min=1)
         limiter.check()
         with patch("hermes_tg_bridge.server._send_rate_limiter", limiter):
             for fn in (send_reaction, remove_reaction, delete_message):
                 with self.assertRaises(HTTPException) as ctx:
-                    await fn(None, None)
+                    await fn(operator, None)
                 self.assertEqual(ctx.exception.status_code, 429)
+
+    def test_profile_token_does_not_spend_the_operator_budget(self) -> None:
+        from types import SimpleNamespace
+
+        from fastapi import HTTPException
+        from hermes_tg_bridge.server import _check_send_rate_limit
+
+        def req(pinned):
+            return SimpleNamespace(state=SimpleNamespace(pinned_profile=pinned))
+
+        with patch("hermes_tg_bridge.server._send_rate_limiter", SendRateLimiter(max_per_min=2)), patch(
+            "hermes_tg_bridge.server._profile_rate_limiters", {}
+        ), patch("hermes_tg_bridge.server._MAX_SENDS_PER_MIN", 2):
+            with self.assertRaises(HTTPException):
+                _check_send_rate_limit(req("p1"), cost=25)
+            _check_send_rate_limit(req("p1"), cost=2)
+            with self.assertRaises(HTTPException):
+                _check_send_rate_limit(req("p1"))
+            _check_send_rate_limit(req(None), cost=2)  # operator budget untouched
+            _check_send_rate_limit(req("p2"), cost=2)
 
     def test_idempotency_key_scoped_by_path_and_profile(self) -> None:
         from unittest.mock import Mock
@@ -332,18 +356,23 @@ class TestReactionRateLimitAndIdempotencyScope(unittest.IsolatedAsyncioTestCase)
 
 @unittest.skipIf(DmInboxBroker is None, "fastapi is not installed in this test environment")
 class TestSecondReviewFixes(unittest.IsolatedAsyncioTestCase):
-    async def test_username_deny_applies_to_numeric_allow_entry(self) -> None:
-        from hermes_tg_bridge.server import ResolvedPeerCache, _resolve_allowed_dm_senders
+    async def test_username_deny_on_numeric_allow_is_checked_per_event(self) -> None:
+        from hermes_tg_bridge.server import (
+            ResolvedPeerCache,
+            _dm_deny_keys,
+            _match_allowed_dm_sender,
+            _resolve_allowed_dm_senders,
+        )
 
         bridge = AsyncMock()
-        bridge.resolve_peer_identifiers.return_value = {"id": "123", "username": "alice", "peer": "123"}
         policy = {"read_allow_chat_ids": ["123", "456"], "read_deny_chat_ids": ["@alice"]}
         with patch("hermes_tg_bridge.server.get_resolved_peer_cache", return_value=ResolvedPeerCache()):
-            bridge.resolve_peer_identifiers.side_effect = lambda peer: {
-                "id": str(peer), "username": "alice" if str(peer) == "123" else None, "peer": str(peer)
-            }
             senders = await _resolve_allowed_dm_senders(bridge, policy)
-        self.assertEqual([s.cursor_key for s in senders], ["456"])
+        # No RPC per allowed id just because deny has a username (header-driven amplification).
+        bridge.resolve_peer_identifiers.assert_not_awaited()
+        deny = _dm_deny_keys(policy)
+        self.assertIsNone(_match_allowed_dm_sender(senders, "123", "alice", deny_keys=deny))
+        self.assertIsNotNone(_match_allowed_dm_sender(senders, "456", "bob", deny_keys=deny))
 
     async def test_username_deny_still_filters_events_when_resolution_fails(self) -> None:
         from hermes_tg_bridge.server import _match_allowed_dm_sender
@@ -392,32 +421,73 @@ class TestThirdReviewFixes(unittest.IsolatedAsyncioTestCase):
         broker.prune_acked({"a": {"123": 0}}, now=start + UNSERVED_DM_EVENT_GRACE_SEC + 1)
         self.assertEqual([e.message_id for e in broker._events], [2])
 
-    async def test_failed_username_resolution_is_cached(self) -> None:
+    async def test_numeric_allow_never_triggers_a_lookup(self) -> None:
         from hermes_tg_bridge.server import ResolvedPeerCache
 
         bridge = AsyncMock()
-        bridge.resolve_peer_identifiers.side_effect = ValueError("Cannot find any entity")
-        cache = ResolvedPeerCache()
-        for _ in range(3):
-            out = await cache.resolve(bridge, "123", need_username=True)
+        out = await ResolvedPeerCache().resolve(bridge, "123")
         self.assertEqual(out["id"], "123")
-        self.assertEqual(bridge.resolve_peer_identifiers.await_count, 1)
+        bridge.resolve_peer_identifiers.assert_not_awaited()
 
-    async def test_failed_lookup_does_not_overwrite_a_fresh_success(self) -> None:
-        import time as _time
+    async def test_prune_keeps_unseeded_senders_of_the_current_request(self) -> None:
+        from hermes_tg_bridge.server import UNSERVED_DM_EVENT_GRACE_SEC
 
-        from hermes_tg_bridge.server import ResolvedPeerCache
+        broker = DmInboxBroker()
+        await broker.push({"id": 7, "sender_id": "555"})
+        later = time.monotonic() + UNSERVED_DM_EVENT_GRACE_SEC + 1
+        broker.prune_acked({}, now=later, keep_senders={"555"})
+        self.assertEqual([e.message_id for e in broker._events], [7])
+        broker.prune_acked({}, now=later)
+        self.assertEqual(len(broker._events), 0)
 
-        cache = ResolvedPeerCache()
-        cache._entries["123"] = (_time.monotonic() + 300, {"id": "123", "username": "alice", "peer": "123"})
-        bridge = AsyncMock()
-        bridge.resolve_peer_identifiers.side_effect = ValueError("boom")
-        cache._entries["123"] = (_time.monotonic() - 1, cache._entries["123"][1])  # expired -> lookup runs
 
-        async def succeed_meanwhile(peer):
-            cache._entries["123"] = (_time.monotonic() + 300, {"id": "123", "username": "alice", "peer": "123"})
-            raise ValueError("boom")
+@unittest.skipIf(DmInboxBroker is None, "fastapi is not installed in this test environment")
+class TestFourthReviewFixes(unittest.IsolatedAsyncioTestCase):
+    async def test_reply_delay_does_not_hold_the_send_lock(self) -> None:
+        from types import SimpleNamespace
 
-        bridge.resolve_peer_identifiers.side_effect = succeed_meanwhile
-        await cache.resolve(bridge, "123", need_username=True)
-        self.assertEqual(cache._entries["123"][1]["username"], "alice")
+        from hermes_tg_bridge.client import BridgeClient
+
+        bridge = BridgeClient(AsyncMock(), reply_delay_sec=0)
+        bridge.ensure_connected = AsyncMock(return_value=True)
+        bridge._get_delay = lambda policy: 0.2
+        async with bridge._send_lock:
+            sleeper = asyncio.ensure_future(bridge._delay_before_write(SimpleNamespace()))
+            await asyncio.sleep(0.05)
+            self.assertFalse(bridge._send_lock.locked())  # others may send meanwhile
+            await sleeper
+            self.assertTrue(bridge._send_lock.locked())  # held again for the caller's exit
+
+    async def test_media_none_or_oversized_leftover_is_never_attached(self) -> None:
+        from hermes_tg_bridge.server import (
+            AllowedDmSender,
+            _enrich_dm_events_with_downloaded_media,
+            _resolve_dm_media_output_path,
+        )
+
+        sender = AllowedDmSender(peer_ref="1", cursor_key="1", match_keys=frozenset({"1"}))
+        event = {"id": 5, "sender_id": "1", "has_media": True, "media_type": "MessageMediaDocument",
+                 "file_name": "a.bin", "mime_type": "application/octet-stream"}
+        with TemporaryDirectory() as root, patch(
+            "hermes_tg_bridge.server.get_config",
+            return_value={"dm_auto_download_media": True, "dm_media_path": root},
+        ), patch.dict("os.environ", {"TELEGRAM_DM_MEDIA_MAX_BYTES": "3"}):
+            out_path = _resolve_dm_media_output_path(dict(event), Path(root).resolve())
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            bridge = AsyncMock()
+
+            async def leave_file(*args, **kwargs):  # oversized download whose unlink failed
+                out_path.write_bytes(b"x" * 10)
+                return None
+
+            bridge.download_media_for_inbox.side_effect = leave_file
+            first = await _enrich_dm_events_with_downloaded_media(
+                bridge=bridge, policy={}, allowed_senders=[sender], events=[dict(event)]
+            )
+            self.assertNotIn("media_path", first[0])
+            # Next poll finds the leftover: the cap is re-checked instead of trusting exists().
+            second = await _enrich_dm_events_with_downloaded_media(
+                bridge=bridge, policy={}, allowed_senders=[sender], events=[dict(event)]
+            )
+            self.assertNotIn("media_path", second[0])
+            self.assertFalse(out_path.exists())

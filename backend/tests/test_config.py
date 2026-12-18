@@ -396,6 +396,11 @@ class TestPolicySecurityHardening(unittest.TestCase):
             path = Path(temp_dir) / "policy.json"
             path.write_text(json.dumps({"profiles": {"a": {"tokenSha256": token_sha256("tok").upper()}, "b": {}}}))
             self.assertEqual(PolicyStore(str(path)).profile_token_hashes(), {"a": token_sha256("tok")})
+            for bad in ({"a": {"tokenSha256": "абв" * 20}}, {"": {"tokenSha256": token_sha256("tok")}}):
+                bad_path = Path(temp_dir) / f"bad{len(str(bad))}.json"
+                bad_path.write_text(json.dumps({"profiles": bad}))
+                with self.assertRaises(ValueError):
+                    PolicyStore(str(bad_path)).profile_token_hashes()
 
 
 class TestPolicyStoreOsError(unittest.TestCase):

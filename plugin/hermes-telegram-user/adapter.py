@@ -252,9 +252,10 @@ def _media_roots() -> list[Path]:
     configured = os.environ.get("HERMES_TG_MEDIA_ROOT", "").strip()
     if configured:
         return [Path(configured).expanduser()]
-    # Unset: accept both backend defaults, the systemd layout and a same-user local run
-    # (TELEGRAM_DM_MEDIA_PATH unset, no policy file). Anything else needs the env var.
-    return [Path(DEFAULT_MEDIA_ROOT), Path.home() / ".hermes" / "telethon" / "dm_inbox_media"]
+    # Unset: only the systemd layout, which the backend owns. A Hermes-writable default
+    # (~/.hermes/...) would let a compromised backend name any file planted there, so a
+    # same-user local run sets HERMES_TG_MEDIA_ROOT explicitly.
+    return [Path(DEFAULT_MEDIA_ROOT)]
 
 
 def _inside_media_root(path: Path) -> bool:
@@ -262,11 +263,7 @@ def _inside_media_root(path: Path) -> bool:
         resolved = path.resolve()
     except (OSError, RuntimeError):
         return False
-    try:
-        roots = _media_roots()
-    except (RuntimeError, KeyError, OSError):  # Path.home() without HOME
-        roots = [Path(DEFAULT_MEDIA_ROOT)]
-    for root in roots:
+    for root in _media_roots():
         try:
             resolved.relative_to(root.resolve())
             return True

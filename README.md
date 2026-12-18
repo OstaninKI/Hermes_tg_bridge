@@ -59,7 +59,7 @@ Telegram  ⇄  backend (Telethon, 127.0.0.1:8765)  ⇄  Hermes plugin "telegram_
 | Component | Supported |
 |---|---|
 | Hermes Agent | v0.22.4 or newer (older v0.22.x lack `allowlist_suppresses_pairing`); Hermes itself needs Python 3.11–3.14 |
-| Backend | Python 3.11–3.14 (CI tests both ends, with the oldest and newest allowed dependencies), Telethon 1.45.x, FastAPI ≥ 0.133, Starlette ≥ 1.3.1 |
+| Backend | Python 3.11–3.14 (CI tests both ends, with the oldest and newest allowed dependencies), Telethon 1.45–1.46, FastAPI ≥ 0.133, Starlette ≥ 1.3.1 |
 | OS | Linux with systemd for the documented deployment; the backend itself runs anywhere Python does |
 
 ## Agent-assisted install
@@ -121,7 +121,7 @@ sudo install -d -o root -g hermes-tg -m 0750 /etc/hermes-tg-bridge
 
 ### 3. Configure secrets and policy
 
-Generate the bridge token, which is shared with the plugin:
+Generate two tokens the same way: the operator token (stays in `secret.env`) and a plugin token (goes to `~/.hermes/.env`, pinned to one profile below):
 
 ```bash
 python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
@@ -135,11 +135,13 @@ TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
 TELEGRAM_BRIDGE_API_TOKEN=<generated token>
 ```
 
-Copy [deploy/policy.json.example](deploy/policy.json.example) to `/etc/hermes-tg-bridge/policy.json` (`root:hermes-tg`, mode 0640). Under `profiles.dm_inbox`, list the Telegram ids or `@usernames` that may DM the agent (`read.allow`) and that the agent may reply to (`write.allow`). The backend rejects everyone else.
+Copy [deploy/policy.json.example](deploy/policy.json.example) to `/etc/hermes-tg-bridge/policy.json` (`root:hermes-tg`, mode 0640). Under `profiles.dm_inbox`, list the Telegram ids or `@usernames` that may DM the agent (`read.allow`) and that the agent may reply to (`write.allow`). The backend rejects everyone else. Pin the plugin token to that profile: set `profiles.dm_inbox.tokenSha256` to the output of `printf %s "$PLUGIN_TOKEN" | shasum -a 256` (see below). An explicit `read.allow: []` means "deliver nothing": the DM inbox returns no events instead of an error.
 
 If `TELEGRAM_POLICY_PATH` is set but the file is missing or unreadable, the backend answers 503 (fail closed) instead of running without restrictions. `/auth/*` stays reachable with the operator token, so you can still re-login while fixing it.
 
-To bind a client to one profile, add `"tokenSha256": "<sha256 hex of a token>"` to that profile (`printf %s "$TOKEN" | shasum -a 256`). Such a token authenticates only as that profile: a request without `X-Hermes-Policy-Profile` uses it, and naming another profile returns 403. Profile tokens cannot use `/auth/*` (re-login); only the operator token can. `TELEGRAM_BRIDGE_API_TOKEN` stays the operator token and may pick any profile. Without any `tokenSha256` nothing changes. With `gateway.multiplex_profiles: true` one plugin serves every Hermes profile with one token: pin that token to the plugin's profile (`HERMES_TG_POLICY_PROFILE`, default `dm_inbox`) and keep the operator token out of `~/.hermes/.env`, so the agent cannot switch itself to a wider profile. Separate tokens per Hermes profile need separate gateway processes. If `HERMES_TG_POLICY_PROFILE` names another profile than the token is pinned to, the plugin stops with `bridge_profile_mismatch`. In no-token mode (`TELEGRAM_BRIDGE_ALLOW_NO_TOKEN=1`) a token becomes required as soon as any profile declares `tokenSha256`; otherwise omitting the token would bypass the pinning. A request that does send a token in that mode must send a valid one: an unknown token gets 401.
+To bind a client to one profile, add `"tokenSha256": "<sha256 hex of a token>"` to that profile (`printf %s "$TOKEN" | shasum -a 256`). Such a token authenticates only as that profile: a request without `X-Hermes-Policy-Profile` uses it, and naming another profile returns 403. Profile tokens cannot use `/auth/*` (re-login); only the operator token can. `TELEGRAM_BRIDGE_API_TOKEN` stays the operator token and may pick any profile. Without any `tokenSha256` nothing changes. With `gateway.multiplex_profiles: true` one plugin serves every Hermes profile with one token: pin that token to the plugin's profile (`HERMES_TG_POLICY_PROFILE`, default `dm_inbox`) and keep the operator token out of `~/.hermes/.env`, so the agent cannot switch itself to a wider profile. Separate tokens per Hermes profile need separate gateway processes. If `HERMES_TG_POLICY_PROFILE` names another profile than the token is pinned to, the plugin stops with `bridge_profile_mismatch`. In no-token mode (`TELEGRAM_BRIDGE_ALLOW_NO_TOKEN=1`) a token becomes required as soon as any profile declares `tokenSha256`; otherwise omitting the token would bypass the pinning. A request that does send a token in that mode must send a valid one: an unknown token gets 401. A `tokenSha256` that is not 64 hex characters, or one on a profile with an empty id, makes the policy invalid (503, fail closed). Each profile token gets its own `TELEGRAM_MAX_SENDS_PER_MIN` budget, so a restricted profile cannot use up the operator's sends.
+
+Pinning holds only while the agent cannot read `secret.env`. A Hermes profile with the terminal tool and passwordless sudo (which setup needs) can `sudo cat` it and use the operator token. Keep terminal off for contact-facing profiles (see [What contacts may do](#what-contacts-may-do)), or drop passwordless sudo after setup.
 
 ### 4. Start the backend
 
@@ -198,7 +200,7 @@ Then install faster-whisper now with `hermes pm install --extra stt-whisper` (or
 Add to `~/.hermes/.env`:
 
 ```ini
-HERMES_TG_BRIDGE_API_TOKEN=<generated token>
+HERMES_TG_BRIDGE_API_TOKEN=<plugin token, not the operator token>
 HERMES_TG_ALLOWED_USERS=123456789,@friend
 # optional: where cron jobs with deliver=telegram_user go
 HERMES_TG_HOME_CHANNEL=123456789
@@ -227,7 +229,7 @@ Environment variables override `gateway.platforms.telegram_user.extra` in Hermes
 | `HERMES_TG_BRIDGE_URL` | `http://127.0.0.1:8765` | Backend URL |
 | `HERMES_TG_POLICY_PROFILE` | `dm_inbox` | Backend policy profile |
 | `HERMES_TG_ALLOWED_USERS` | — | Comma-separated ids/usernames Hermes accepts (also Hermes' own user allowlist). Unset: whoever the backend policy allows. Set but empty means no one |
-| `HERMES_TG_MEDIA_ROOT` | `/var/lib/hermes-tg-bridge-media` and `~/.hermes/telethon/dm_inbox_media` | The plugin only attaches inbound media files under this directory; set it to the backend's `TELEGRAM_DM_MEDIA_PATH` when that is anywhere else (for example next to a custom policy file) |
+| `HERMES_TG_MEDIA_ROOT` | `/var/lib/hermes-tg-bridge-media` | The plugin only attaches inbound media files under this directory; set it to the backend's `TELEGRAM_DM_MEDIA_PATH` when that is anywhere else, including a same-user local run (`~/.hermes/telethon/dm_inbox_media`), which is no longer accepted by default because Hermes itself can write there |
 | `HERMES_TG_ALLOW_ALL_USERS` | `false` | Accept every sender the backend lets through (dev only) |
 | `HERMES_TG_WRITE_TO` | same as `HERMES_TG_ALLOWED_USERS` | Comma-separated ids/usernames the plugin asks the backend to allow sends to. Set but empty means no one |
 | `HERMES_TG_DENY_FROM` | — | Comma-separated ids/usernames whose DMs the backend must not deliver |
@@ -273,7 +275,7 @@ All optional; set them in the systemd unit or `secret.env`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TELEGRAM_MAX_SENDS_PER_MIN` | `25` | Hard cap on outgoing sends per process (runaway-agent fuse); a message split into N parts costs N |
+| `TELEGRAM_MAX_SENDS_PER_MIN` | `25` | Hard cap on outgoing sends per minute (runaway-agent fuse), counted separately for the operator token and for each pinned profile token; a message split into N parts costs N |
 | `TELEGRAM_FLOOD_WAIT_MAX_SLEEP_SEC` | `30` | Longest FloodWait the backend sleeps through before returning `429 Retry-After` |
 | `TELEGRAM_BRIDGE_LISTEN` | `127.0.0.1:8765` | `host:port` the backend listens on; `run --host/--port` override it |
 | `TELEGRAM_SESSION_STRING` | — | Telethon `StringSession` used instead of the `TELEGRAM_SESSION_PATH` file; wins when both are set |
@@ -304,11 +306,11 @@ State paths default to the directory of `TELEGRAM_POLICY_PATH`, or `~/.hermes/te
 - **Network:** the backend binds to `127.0.0.1` only and requires the bearer token. Running without one needs an explicit `TELEGRAM_BRIDGE_ALLOW_NO_TOKEN=1`.
 - **Access policy:**
   - Read and write allowlists live in the backend policy. The plugin's `X-Hermes-Allow-From` / `X-Hermes-Write-To` headers can only **narrow** them (intersection), never widen them.
-  - `X-Hermes-Reply-Delay-Sec` / `-Max-Sec` can only **raise** the delay set by the policy, are capped at 60 s, and non-finite values (`inf`, `nan`) are rejected with 400.
+  - `X-Hermes-Reply-Delay-Sec` / `-Max-Sec` can only **raise** the delay set by the policy, are capped at 60 s, and non-finite values (`inf`, `nan`) are rejected with 400. The delay does not hold the shared send lock, so one client's long delay never stalls other sends.
   - `sources.autoDiscover` adds discovered chats only to a non-empty `read.allow` (or fills an unset one); an explicit `[]` stays empty. `X-Hermes-Allow-From` narrows after discovery, and `/sources` honours the read allowlist.
   - With `HERMES_TG_ALLOWED_USERS` set, Hermes never sends pairing codes to strangers from your personal account.
   - What an allowed contact can make the agent do is set in Hermes, per profile: see [What contacts may do](#what-contacts-may-do).
-- **Send limits:** an app-level rate limit (`TELEGRAM_MAX_SENDS_PER_MIN`) sits on top of FloodWait handling. Messages, reactions and deletions all count, and a long message counts once per Telegram message it splits into. Idempotency keys are scoped per endpoint and policy profile.
+- **Send limits:** an app-level rate limit (`TELEGRAM_MAX_SENDS_PER_MIN`) sits on top of FloodWait handling. Messages, reactions and deletions all count, and a long message counts once per Telegram message it splits into. The budget is per token: the operator token shares one, each pinned profile token has its own. Idempotency keys are scoped per endpoint and policy profile. `read.deny` by username is checked per incoming message, so it never makes the backend look up every allowed id.
 - **2FA attempts:** `/auth/qr/2fa` accepts 5 passwords per QR login, then answers 429 until you start a new login with `/auth/qr/start`.
 - **Session:** the Telegram session is stored in a directory only the backend's service user can read.
 

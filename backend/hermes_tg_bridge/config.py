@@ -5,6 +5,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -301,8 +302,15 @@ class PolicyStore:
         for pid, profile in profiles.items():
             if isinstance(profile, dict) and isinstance(profile.get("tokenSha256"), str):
                 digest = profile["tokenSha256"].strip().lower()
-                if digest:
-                    out[str(pid)] = digest
+                if not digest:
+                    continue
+                # Fail closed (503) on a typo instead of a 500 from compare_digest on non-ASCII,
+                # and on an empty id, which would pin to the (falsy) default profile.
+                if not str(pid).strip():
+                    raise ValueError("A profile with tokenSha256 must have a non-empty id")
+                if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                    raise ValueError(f"Profile {pid!r}: tokenSha256 must be 64 hex characters")
+                out[str(pid)] = digest
         return out
 
     def resolve(self, profile_id: str | None) -> dict[str, Any]:

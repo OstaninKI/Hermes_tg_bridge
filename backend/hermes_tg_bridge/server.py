@@ -22,6 +22,7 @@ from hermes_tg_bridge.client import (
     BridgeClient,
     BridgeError,
     BridgeValidationError,
+    _drop_if_over_cap,
     _normalize_peer,
     _serialize_message,
     _split_text,
@@ -158,45 +159,30 @@ class AllowedDmSender:
 
 
 class ResolvedPeerCache:
+    """Caches peer -> identifiers for non-numeric allow entries (usernames).
+
+    Numeric ids are returned as-is: read.deny by username is checked per event
+    (sender_username), so it never forces a lookup per allowed id.
+    # ponytail: concurrent misses for one peer may each do an RPC; add per-key
+    # futures if duplicate lookups ever show up in FloodWaits.
+    """
+
     def __init__(self, ttl_sec: float = 300.0) -> None:
         self._ttl_sec = max(1.0, ttl_sec)
         self._entries: dict[str, tuple[float, dict[str, str | None]]] = {}
-        self._lock = asyncio.Lock()
 
-    async def resolve(
-        self, bridge: BridgeClient, peer: str | int, *, need_username: bool = False
-    ) -> dict[str, str | None]:
+    async def resolve(self, bridge: BridgeClient, peer: str | int) -> dict[str, str | None]:
         normalized = _normalize_peer(peer)
-        numeric = {"peer": normalized, "id": normalized, "username": None}
         if normalized and normalized not in {"*", "me"} and normalized.lstrip("-").isdigit():
-            if not need_username:
-                return numeric
-            # A username deny must see the username behind a numeric allow entry.
-            try:
-                return await self._resolve_cached(bridge, peer, normalized)
-            except Exception:
-                # Cache the failure too: a bare id Telethon cannot resolve would otherwise
-                # cost an RPC and a warning on every poll. Deny is still checked per event.
-                logger.warning("Could not resolve username for %s; deny is checked per event", normalized)
-                async with self._lock:
-                    current = self._entries.get(normalized)
-                    if not current or current[0] <= time.monotonic():  # keep a concurrent success
-                        self._entries[normalized] = (time.monotonic() + self._ttl_sec, dict(numeric))
-                return numeric
-        return await self._resolve_cached(bridge, peer, normalized)
-
-    async def _resolve_cached(
-        self, bridge: BridgeClient, peer: str | int, normalized: str
-    ) -> dict[str, str | None]:
+            return {"peer": normalized, "id": normalized, "username": None}
         cache_key = normalized or str(peer).strip()
-        now = time.monotonic()
-        async with self._lock:
-            cached = self._entries.get(cache_key)
-            if cached and cached[0] > now:
-                return dict(cached[1])
-            identifiers = await bridge.resolve_peer_identifiers(peer)
-            self._entries[cache_key] = (now + self._ttl_sec, dict(identifiers))
-            return dict(identifiers)
+        cached = self._entries.get(cache_key)
+        if cached and cached[0] > time.monotonic():
+            return dict(cached[1])
+        # No lock across the RPC: one slow get_entity must not stall every poll.
+        identifiers = await bridge.resolve_peer_identifiers(peer)
+        self._entries[cache_key] = (time.monotonic() + self._ttl_sec, dict(identifiers))
+        return dict(identifiers)
 
 
 UNSERVED_DM_EVENT_GRACE_SEC = 300.0
@@ -245,7 +231,12 @@ class DmInboxBroker:
         except TimeoutError:
             return
 
-    def prune_acked(self, all_cursors: dict[str, dict[str, int]], now: float | None = None) -> None:
+    def prune_acked(
+        self,
+        all_cursors: dict[str, dict[str, int]],
+        now: float | None = None,
+        keep_senders: set[str] | frozenset[str] = frozenset(),
+    ) -> None:
         """Drop events nobody still needs.
 
         An event goes once every consumer serving its sender has acked it, or when no
@@ -264,6 +255,8 @@ class DmInboxBroker:
         def droppable(event: InboundDmEvent) -> bool:
             positions = [c[event.sender_key] for c in all_cursors.values() if event.sender_key in c]
             if not positions:
+                if event.sender_key in keep_senders:
+                    return False
                 return now - event.received_at > UNSERVED_DM_EVENT_GRACE_SEC
             return min(positions) >= event.message_id
 
@@ -383,6 +376,10 @@ class SendRateLimiter:
 # _bridge/_config/etc. they don't need lifespan-managed init/teardown; module-level is enough.
 _idempotency_cache = IdempotencyCache(_IDEMPOTENCY_TTL_SEC, _IDEMPOTENCY_MAX_KEYS)
 _send_rate_limiter = SendRateLimiter(_MAX_SENDS_PER_MIN)
+# Profile tokens get their own budget, so a restricted profile cannot spend the operator's
+# (or another profile's) sends. # ponytail: the charge happens before the policy/peer check and
+# is not refunded on 4xx; with per-profile buckets a profile only burns its own budget.
+_profile_rate_limiters: dict[str, SendRateLimiter] = {}
 
 
 async def _create_client() -> BridgeClient:
@@ -675,7 +672,7 @@ def _text_send_cost(text: str) -> int:
     return max(1, len(_split_text(text or "", MAX_MESSAGE_LENGTH)))
 
 
-def _check_send_rate_limit(cost: int = 1) -> None:
+def _check_send_rate_limit(request: Request, cost: int = 1) -> None:
     """Raise 429 (without touching Telegram) if the app-level outgoing send limit is exceeded.
 
     # ponytail: this is a blunt safety cap against a runaway agent, not traffic shaping.
@@ -684,7 +681,12 @@ def _check_send_rate_limit(cost: int = 1) -> None:
     # Deliberately not applied to typing/read receipts: those are one-per-turn control
     # signals from the gateway, and capping them would break ordinary replies.
     """
-    retry_after = _send_rate_limiter.check(cost)
+    pinned = getattr(request.state, "pinned_profile", None)
+    if pinned is None:
+        limiter = _send_rate_limiter
+    else:
+        limiter = _profile_rate_limiters.setdefault(pinned, SendRateLimiter(_MAX_SENDS_PER_MIN))
+    retry_after = limiter.check(cost)
     if retry_after is not None:
         raise HTTPException(
             status_code=429,
@@ -1003,14 +1005,13 @@ async def _resolve_allowed_dm_senders(bridge: BridgeClient, policy: dict) -> lis
     deny = set(_dm_deny_keys(policy))
     if "*" in deny:
         return []
-    need_username = any(not key.lstrip("-").isdigit() for key in deny)
     senders: list[AllowedDmSender] = []
     seen_cursor_keys: set[str] = set()
     for value in allow:
         normalized = _normalize_peer(value)
         if normalized in {"", "*", "me"}:
             continue
-        identifiers = await get_resolved_peer_cache().resolve(bridge, value, need_username=need_username)
+        identifiers = await get_resolved_peer_cache().resolve(bridge, value)
         cursor_key = identifiers.get("id") or identifiers.get("peer")
         if not cursor_key or cursor_key in seen_cursor_keys:
             continue
@@ -1029,7 +1030,8 @@ async def _resolve_allowed_dm_senders(bridge: BridgeClient, policy: dict) -> lis
             )
         )
         seen_cursor_keys.add(cursor_key)
-    if not senders and not deny:
+    if not senders and allow and not deny:
+        # allow: [] is a deliberate "deliver nothing" (fully denied profile), not an error.
         raise BridgeError(
             "DM inbox requires at least one explicit allowed sender.",
             status_code=400,
@@ -1314,7 +1316,9 @@ async def _enrich_dm_events_with_downloaded_media(
         output_path = _resolve_dm_media_output_path(event, media_root)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         if output_path.exists():
-            _store_dm_media_paths(event, output_path)
+            # A file from an earlier poll: re-check the cap, a failed unlink may have left it.
+            if not _drop_if_over_cap(output_path):
+                _store_dm_media_paths(event, output_path)
             continue
         try:
             downloaded = await bridge.download_media_for_inbox(
@@ -1335,9 +1339,7 @@ async def _enrich_dm_events_with_downloaded_media(
             if not resolved.is_absolute():
                 resolved = output_path
             _store_dm_media_paths(event, resolved.resolve())
-            continue
-        if output_path.exists():
-            _store_dm_media_paths(event, output_path.resolve())
+        # None means skipped, oversized or partial: never attach whatever is at output_path.
 
     return events
 
@@ -1347,7 +1349,7 @@ async def send_message(request: Request, body: SendMessageBody):
     idempotency_key, cached = _check_send_idempotency(request)
     if cached is not _MISSING:
         return cached
-    _check_send_rate_limit(_text_send_cost(body.text))
+    _check_send_rate_limit(request, _text_send_cost(body.text))
     bridge = get_bridge()
     try:
         overrides = await resolve_request_policy(request)
@@ -1379,7 +1381,7 @@ async def send_file(request: Request, body: SendFileBody):
     idempotency_key, cached = _check_send_idempotency(request)
     if cached is not _MISSING:
         return cached
-    _check_send_rate_limit()
+    _check_send_rate_limit(request)
     bridge = get_bridge()
     try:
         overrides = await resolve_request_policy(request)
@@ -1413,7 +1415,7 @@ async def send_voice(request: Request, body: SendVoiceBody):
     idempotency_key, cached = _check_send_idempotency(request)
     if cached is not _MISSING:
         return cached
-    _check_send_rate_limit()
+    _check_send_rate_limit(request)
     bridge = get_bridge()
     try:
         overrides = await resolve_request_policy(request)
@@ -1459,7 +1461,7 @@ async def send_sticker(request: Request, body: SendStickerBody):
     idempotency_key, cached = _check_send_idempotency(request)
     if cached is not _MISSING:
         return cached
-    _check_send_rate_limit()
+    _check_send_rate_limit(request)
     bridge = get_bridge()
     try:
         overrides = await resolve_request_policy(request)
@@ -1485,7 +1487,7 @@ async def send_location(request: Request, body: SendLocationBody):
     idempotency_key, cached = _check_send_idempotency(request)
     if cached is not _MISSING:
         return cached
-    _check_send_rate_limit()
+    _check_send_rate_limit(request)
     bridge = get_bridge()
     try:
         overrides = await resolve_request_policy(request)
@@ -1509,7 +1511,7 @@ async def send_location(request: Request, body: SendLocationBody):
 
 @app.post("/edit_message")
 async def edit_message(request: Request, body: EditMessageBody):
-    _check_send_rate_limit()
+    _check_send_rate_limit(request)
     bridge = get_bridge()
     try:
         overrides = await resolve_request_policy(request)
@@ -1531,7 +1533,7 @@ async def edit_message(request: Request, body: EditMessageBody):
 
 @app.post("/delete_message")
 async def delete_message(request: Request, body: DeleteMessageBody):
-    _check_send_rate_limit()
+    _check_send_rate_limit(request)
     bridge = get_bridge()
     try:
         overrides = await resolve_request_policy(request)
@@ -1553,7 +1555,7 @@ async def delete_message(request: Request, body: DeleteMessageBody):
 
 @app.post("/forward_message")
 async def forward_message(request: Request, body: ForwardMessageBody):
-    _check_send_rate_limit()
+    _check_send_rate_limit(request)
     bridge = get_bridge()
     try:
         overrides = await resolve_request_policy(request)
@@ -2248,7 +2250,7 @@ async def pinned_messages(request: Request, peer: str | int, limit: int = 20):
 
 @app.post("/send_reaction")
 async def send_reaction(request: Request, body: ReactionBody):
-    _check_send_rate_limit()
+    _check_send_rate_limit(request)
     bridge = get_bridge()
     try:
         overrides = await resolve_request_policy(request)
@@ -2271,7 +2273,7 @@ async def send_reaction(request: Request, body: ReactionBody):
 
 @app.post("/remove_reaction")
 async def remove_reaction(request: Request, body: ReactionDeleteBody):
-    _check_send_rate_limit()
+    _check_send_rate_limit(request)
     bridge = get_bridge()
     try:
         overrides = await resolve_request_policy(request)
@@ -2332,19 +2334,25 @@ async def poll_dm_inbox(request: Request, timeout_ms: int = 25000, limit: int = 
         timeout_ms = min(max(0, timeout_ms), 60_000)
         policy = await resolve_request_policy(request)
         allowed_senders = await _resolve_allowed_dm_senders(bridge, policy)
-        get_dm_broker().prune_acked(get_dm_cursor_store().all_cursors())
-        if not allowed_senders:
-            # Everything is denied by read.deny: nothing to deliver.
-            return {"events": [], "consumer_id": _resolve_dm_consumer_id(policy)}
         consumer_id = _resolve_dm_consumer_id(policy)
         cursor_store = get_dm_cursor_store()
-        await _seed_dm_cursors(
-            bridge=bridge,
-            policy=policy,
-            allowed_senders=allowed_senders,
-            consumer_id=consumer_id,
-            cursor_store=cursor_store,
+        seeded = False
+        if allowed_senders:
+            seeded = await _seed_dm_cursors(
+                bridge=bridge,
+                policy=policy,
+                allowed_senders=allowed_senders,
+                consumer_id=consumer_id,
+                cursor_store=cursor_store,
+            )
+        # After seeding, and never dropping this request's own senders as "unserved":
+        # an unseeded new sender's old unread message must survive until it is served.
+        get_dm_broker().prune_acked(
+            cursor_store.all_cursors(), keep_senders={s.cursor_key for s in allowed_senders}
         )
+        if not allowed_senders:
+            # Everything is denied (read.deny "*" or allow: []): nothing to deliver.
+            return {"events": [], "consumer_id": consumer_id}
         cursor_map = cursor_store.get_consumer_cursors(consumer_id)
         broker = get_dm_broker()
         capped_limit = min(max(1, limit), 50)
@@ -2352,7 +2360,9 @@ async def poll_dm_inbox(request: Request, timeout_ms: int = 25000, limit: int = 
 
         # An overflowed ring buffer means "there may be events we never handed
         # out", so history recovery has to run even if the buffer is not empty.
-        overflowed = broker.take_dropped_flag(consumer_id)
+        # So does a freshly seeded cursor: another consumer's poll or an ack may have
+        # pruned that sender's old unread events as unserved before it existed.
+        overflowed = broker.take_dropped_flag(consumer_id) or seeded
         events = broker.list_pending(
             allowed_senders=allowed_senders,
             cursor_map=cursor_map,

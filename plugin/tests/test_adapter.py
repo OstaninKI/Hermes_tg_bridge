@@ -1168,12 +1168,12 @@ def test_poll_loop_stops_on_profile_mismatch():
     assert getattr(adapter, "_fatal_error_code", None) == "bridge_profile_mismatch"
 
 
-def test_media_root_unset_accepts_both_backend_defaults(tmp_path, monkeypatch):
+def test_media_root_unset_accepts_only_the_system_default(tmp_path, monkeypatch):
     from adapter import _inside_media_root
 
     monkeypatch.delenv("HERMES_TG_MEDIA_ROOT")
     monkeypatch.setenv("HOME", str(tmp_path))
     local = tmp_path / ".hermes" / "telethon" / "dm_inbox_media" / "1.jpg"
-    assert _inside_media_root(local)
+    assert not _inside_media_root(local)  # Hermes-writable: needs an explicit opt-in
     assert _inside_media_root(Path("/var/lib/hermes-tg-bridge-media/1.jpg"))
     assert not _inside_media_root(tmp_path / "elsewhere.jpg")

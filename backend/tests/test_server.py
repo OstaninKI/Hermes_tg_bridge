@@ -404,6 +404,7 @@ class TestSendMessageSafety(unittest.IsolatedAsyncioTestCase):
 
     def _make_request(self, idempotency_key: str | None = None) -> Mock:
         request = Mock(spec=["url", "headers", "method", "state"])
+        request.state.pinned_profile = None
         headers = {}
         if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
