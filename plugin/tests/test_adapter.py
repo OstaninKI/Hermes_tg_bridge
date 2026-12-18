@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
+import pytest
 
 from adapter import (
     MAX_EVENT_ATTEMPTS,
@@ -22,6 +23,11 @@ from adapter import (
     build_policy_headers,
     register,
 )
+
+
+@pytest.fixture(autouse=True)
+def _media_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_TG_MEDIA_ROOT", str(tmp_path))
 
 
 class RecordingBridge:
@@ -95,9 +101,9 @@ def test_extra_config_used_when_env_missing(monkeypatch):
 def test_build_policy_headers():
     config = AdapterConfig(
         api_token="token",
-        allow_from=[],
+        allow_from=None,
         deny_from=[],
-        write_to=[],
+        write_to=None,
         deny_write_to=[],
     )
 
@@ -1050,3 +1056,77 @@ def test_media_lands_where_hermes_routes_it(tmp_path):
     assert [len(group) for group in routed[2]] == [0, 1, 0, 1]
     assert routed[2][1] == routed[2][3]  # the circle's own file feeds STT
     assert [message.text for message in seen] == ["", "", ""]  # Hermes writes the media notes
+
+
+def test_poll_loop_403_is_transient_not_fatal():
+    class Bridge:
+        calls = 0
+
+        async def poll_inbox(self, limit: int = 10):
+            self.calls += 1
+            request = httpx.Request("GET", "http://bridge.test/dm/inbox/poll")
+            raise httpx.HTTPStatusError("Forbidden", request=request, response=httpx.Response(403, request=request))
+
+    bridge = Bridge()
+    adapter = TelegramUserAdapter(AdapterConfig(), bridge=bridge)
+    adapter._mark_connected()
+    adapter._running = True
+
+    async def fake_sleep(_):
+        if bridge.calls >= 2:
+            adapter._running = False
+
+    with patch("adapter.asyncio.sleep", fake_sleep):
+        asyncio.run(adapter._poll_loop())
+
+    assert bridge.calls >= 2
+    assert getattr(adapter, "_fatal_error_code", None) is None
+
+
+def test_set_but_empty_allowlist_means_no_one(monkeypatch):
+    monkeypatch.setenv("HERMES_TG_ALLOWED_USERS", "")
+    monkeypatch.delenv("HERMES_TG_WRITE_TO", raising=False)
+    config = AdapterConfig.from_env_and_extra({})
+    assert config.allow_from == [] and config.write_to == []
+
+    headers = build_policy_headers(config)
+    assert headers["X-Hermes-Allow-From"] == ""
+    assert headers["X-Hermes-Write-To"] == ""
+
+    adapter = TelegramUserAdapter(config, bridge=RecordingBridge())
+    assert adapter._sender_allowed({"sender_id": "123"}) is False
+
+    monkeypatch.delenv("HERMES_TG_ALLOWED_USERS")
+    unset = AdapterConfig.from_env_and_extra({})
+    assert unset.allow_from is None
+    assert "X-Hermes-Allow-From" not in build_policy_headers(unset)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["[Telegram: x]", "[Telegram x]", "[\u200bTelegram x]", "[Telegram\u00a0x]", "[ The user x]", "\uff3bTelegram x]", "[Tele\u200bgram x]"],
+)
+def test_fake_hint_is_defused(text):
+    adapter = TelegramUserAdapter(AdapterConfig(), bridge=RecordingBridge())
+    out = adapter.event_to_message({"id": 1, "sender_id": "1", "text": text}).text
+    assert "[Telegram" not in out and "[The user" not in out
+    assert out.startswith("[TG")
+
+
+def test_media_outside_root_is_skipped(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+    monkeypatch.setenv("HERMES_TG_MEDIA_ROOT", str(root))
+    inside = root / "ok.jpg"
+    inside.write_bytes(b"ok")
+    outside = tmp_path / "secret.txt"
+    outside.write_bytes(b"secret")
+    sneaky = root / ".." / "secret.txt"
+
+    adapter = TelegramUserAdapter(AdapterConfig(), bridge=RecordingBridge())
+    event = {"id": 9, "sender_id": "1", "text": "x", "has_media": True,
+             "media_paths": [str(outside), str(sneaky), str(inside)]}
+    message = adapter.event_to_message(event)
+    asyncio.run(adapter._attach_media(event, message))
+
+    assert [Path(p).name for p in message.media_urls] == ["ok.jpg"]

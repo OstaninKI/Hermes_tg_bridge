@@ -6,6 +6,7 @@ import inspect
 import logging
 import os
 import re
+import unicodedata
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -180,6 +181,7 @@ SEND_KEY_TTL_SEC = 120.0
 MAX_TRACKED_SEND_KEYS = 256
 
 # Skip inline media larger than this; the agent still gets the text and a marker.
+DEFAULT_MEDIA_ROOT = "/var/lib/hermes-tg-bridge-media"
 MAX_INLINE_MEDIA_BYTES = 100 * 1024 * 1024
 MEDIA_PLACEHOLDER_PREFIX = "[Telegram media: "
 
@@ -226,6 +228,30 @@ def _list(value: Any) -> list[str]:
         if separator in text:
             return [item.strip() for item in text.split(separator) if item.strip()]
     return [text]
+
+
+_FAKE_HINT_RE = re.compile(r"\[\s*(Telegram|The user)\b", re.IGNORECASE)
+
+
+def _sanitize_inbound_text(text: str) -> str:
+    """Defuse sender-typed "[Telegram ...]" / "[The user ...]" fake hints.
+
+    NFKC folds fullwidth/compatibility lookalikes (and NBSP) to plain forms and
+    category-Cf characters (zero-width space/joiner, BOM, ...) are dropped first,
+    so those tricks cannot slip a hint past the match.
+    """
+    text = unicodedata.normalize("NFKC", text)
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return _FAKE_HINT_RE.sub("[TG", text)
+
+
+def _inside_media_root(path: Path) -> bool:
+    root = Path(os.environ.get("HERMES_TG_MEDIA_ROOT") or DEFAULT_MEDIA_ROOT)
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (ValueError, OSError, RuntimeError):
+        return False
+    return True
 
 
 def _normalize_peer_key(value: Any) -> str:
@@ -295,9 +321,10 @@ class AdapterConfig:
     bridge_url: str = "http://127.0.0.1:8765"
     api_token: str = ""
     policy_profile: str = "dm_inbox"
-    allow_from: list[str] = field(default_factory=list)
+    # None = unset (no narrowing); [] = set but empty (no one).
+    allow_from: list[str] | None = None
     deny_from: list[str] = field(default_factory=list)
-    write_to: list[str] = field(default_factory=list)
+    write_to: list[str] | None = None
     deny_write_to: list[str] = field(default_factory=list)
     allow_all_users: bool = False
     mark_read_on_inbound: bool = True
@@ -333,7 +360,8 @@ class AdapterConfig:
                 return extra["api_token"]
             return fallback
 
-        allow_from = _list(pick_any("ALLOWED_USERS", ["allow_from", "allowed_users"]))
+        allow_raw = pick_any("ALLOWED_USERS", ["allow_from", "allowed_users"])
+        allow_from = _list(allow_raw) if allow_raw is not None else None
         # An explicitly configured (even empty) write_to means "these peers and no
         # others" — only an absent one falls back to mirroring the read allowlist.
         write_to_raw = pick("WRITE_TO", "write_to")
@@ -377,11 +405,12 @@ def build_policy_headers(config: AdapterConfig) -> dict[str, str]:
         "X-Hermes-Policy-Profile": config.policy_profile,
     }
     # The backend intersects these with its own policy, so they can only narrow it.
-    if config.allow_from:
+    # Set-but-empty is sent as an empty value: the backend parses it to [] = no one.
+    if config.allow_from is not None:
         headers["X-Hermes-Allow-From"] = ",".join(config.allow_from)
     if config.deny_from:
         headers["X-Hermes-Deny-From"] = ",".join(config.deny_from)
-    if config.write_to:
+    if config.write_to is not None:
         headers["X-Hermes-Write-To"] = ",".join(config.write_to)
     if config.deny_write_to:
         headers["X-Hermes-Deny-Write-To"] = ",".join(config.deny_write_to)
@@ -499,7 +528,7 @@ class TelegramUserAdapter(BasePlatformAdapter):
         self._failed_events: OrderedDict[tuple[str, str], int] = OrderedDict()
         self._send_keys: OrderedDict[str, tuple[str, float]] = OrderedDict()
         self._allow_keys = frozenset(
-            key for key in (_normalize_peer_key(item) for item in self.adapter_config.allow_from) if key
+            key for key in (_normalize_peer_key(item) for item in (self.adapter_config.allow_from or ())) if key
         )
 
     @property
@@ -520,7 +549,7 @@ class TelegramUserAdapter(BasePlatformAdapter):
 
     def _sender_allowed(self, event: dict[str, Any]) -> bool:
         """UX-level filter. The backend policy is the actual trust boundary."""
-        if self.adapter_config.allow_all_users or not self._allow_keys:
+        if self.adapter_config.allow_all_users or self.adapter_config.allow_from is None:
             return True
         candidates = {
             _normalize_peer_key(event.get("sender_id")),
@@ -558,7 +587,7 @@ class TelegramUserAdapter(BasePlatformAdapter):
 
     def event_to_message(self, event: dict[str, Any]) -> MessageEvent:
         # A sender must not be able to type a fake "[Telegram ...]" hint.
-        text = re.sub(r"\[(Telegram|The user)\s", r"[TG ", str(event.get("text") or ""), flags=re.IGNORECASE)
+        text = _sanitize_inbound_text(str(event.get("text") or ""))
         hints = _inbound_hints(event)
         if not text and not hints and event.get("has_media"):
             # Dropped again once a file is attached: Hermes then writes its own media note.
@@ -615,6 +644,9 @@ class TelegramUserAdapter(BasePlatformAdapter):
             if not isinstance(raw_path, str) or not raw_path.strip():
                 continue
             path = Path(raw_path)
+            if not _inside_media_root(path):
+                logger.warning("[telegram_user] refusing inbound media outside the media root: %s", raw_path)
+                continue
             try:
                 stat = await asyncio.to_thread(path.stat)
             except OSError as exc:
@@ -702,7 +734,7 @@ class TelegramUserAdapter(BasePlatformAdapter):
                 raise
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
-                if status in (401, 403):
+                if status == 401:
                     logger.error("[telegram_user] bridge rejected our token (%s); stopping poll loop", status)
                     self._set_fatal_error("bridge_unauthorized", str(exc), retryable=False)
                     self._mark_disconnected()
@@ -962,7 +994,7 @@ def startup_summary(config: AdapterConfig, health: Any = None, platform_config: 
         "bridge_status": status or "unknown",
         "token_set": bool(config.api_token),
         "policy": config.policy_profile,
-        "allowed_users": len(config.allow_from),
+        "allowed_users": len(config.allow_from or []),
         "allow_all": config.allow_all_users,
         "home_channel": _home_channel_source(platform_config),
         "mark_read": config.mark_read_on_inbound,
