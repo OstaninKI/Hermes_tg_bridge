@@ -69,7 +69,7 @@ Fixed layout, used in every command below:
 | `/opt/hermes-tg-bridge` (repo + `backend/.venv`) | `root`, 0755 |
 | `/etc/hermes-tg-bridge/secret.env`, `policy.json` | `root:hermes-tg`, dir 0750, files 0640 |
 | `/var/lib/hermes-tg-bridge` (session, state) | `hermes-tg`, 0700 |
-| `/var/lib/hermes-tg-bridge-media` (inbound media) | `hermes-tg:hermes-tg`, 2750 |
+| `/var/lib/hermes-tg-bridge-media` (inbound media) | `hermes-tg:hermes-tg-media`, 2750 |
 
 ## Step 0. Preflight (no user action)
 
@@ -161,11 +161,13 @@ On `API_BAD`, ask the user to fix the file. If the user sends the values in chat
 
 ```bash
 id hermes-tg >/dev/null 2>&1 || sudo useradd --system --home-dir /var/lib/hermes-tg-bridge --shell /usr/sbin/nologin hermes-tg
+getent group hermes-tg-media >/dev/null || sudo groupadd --system hermes-tg-media
+sudo usermod -aG hermes-tg-media hermes-tg
 [ -d /opt/hermes-tg-bridge/.git ] || sudo git clone https://github.com/OstaninKI/Hermes_tg_bridge.git /opt/hermes-tg-bridge
 sudo python3 -m venv /opt/hermes-tg-bridge/backend/.venv
 sudo /opt/hermes-tg-bridge/backend/.venv/bin/pip install -q '/opt/hermes-tg-bridge/backend[fast]'
 sudo install -d -o hermes-tg -g hermes-tg -m 0700 /var/lib/hermes-tg-bridge
-sudo install -d -o hermes-tg -g hermes-tg -m 2750 /var/lib/hermes-tg-bridge-media
+sudo install -d -o hermes-tg -g hermes-tg-media -m 2750 /var/lib/hermes-tg-bridge-media
 sudo install -d -o root -g hermes-tg -m 0750 /etc/hermes-tg-bridge
 /opt/hermes-tg-bridge/backend/.venv/bin/hermes-tg-bridge --help >/dev/null && echo INSTALL_OK
 ```
@@ -281,7 +283,7 @@ mkdir -p "$HH/plugins" "$HH/backups"
 [ -e "$HH/plugins/hermes-telegram-user" ] && mv "$HH/plugins/hermes-telegram-user" "$HH/backups/plugin-$(date +%Y%m%d-%H%M%S)"
 cp -r /opt/hermes-tg-bridge/plugin/hermes-telegram-user "$HH/plugins/"
 hermes -p default plugins enable hermes-telegram-user
-sudo usermod -aG hermes-tg "$(id -un)"        # (root) read inbound media
+sudo usermod -aG hermes-tg-media "$(id -un)"        # (root) read inbound media; never add this user to hermes-tg (it can read secrets)
 ```
 
 Add these to `$HH/.env`, replacing existing keys rather than duplicating them, and keep the file mode 0600:

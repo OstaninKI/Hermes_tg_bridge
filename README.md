@@ -93,9 +93,9 @@ The steps below set up the hardened layout from `deploy/`:
 | `/opt/hermes-tg-bridge` | `root`, 0755 | code and virtualenv |
 | `/etc/hermes-tg-bridge` | `root:hermes-tg`, 0750 | `secret.env` (0640), `policy.json` (0640) |
 | `/var/lib/hermes-tg-bridge` | `hermes-tg`, 0700 | session, inbox cursors, lock |
-| `/var/lib/hermes-tg-bridge-media` | `hermes-tg:hermes-tg`, 2750 | downloaded inbound media (Hermes reads these) |
+| `/var/lib/hermes-tg-bridge-media` | `hermes-tg:hermes-tg-media`, 2750 | downloaded inbound media (Hermes reads these) |
 
-The Telegram session is full access to your account. Keep it readable only by `hermes-tg`, never by the user that runs Hermes.
+The Telegram session is full access to your account. Keep it readable only by `hermes-tg`, never by the user that runs Hermes. That user joins only the separate `hermes-tg-media` group, which owns nothing but the media directory. Never add it to `hermes-tg`: that group can read `secret.env` (API hash, token, session string).
 
 ### 1. Get Telegram API credentials
 
@@ -107,11 +107,13 @@ Use your own `api_id`; never borrow one. Telegram's API terms forbid the word "T
 
 ```bash
 sudo useradd --system --home-dir /var/lib/hermes-tg-bridge --shell /usr/sbin/nologin hermes-tg
+sudo groupadd --system hermes-tg-media
+sudo usermod -aG hermes-tg-media hermes-tg
 sudo git clone https://github.com/OstaninKI/Hermes_tg_bridge.git /opt/hermes-tg-bridge
 sudo python3 -m venv /opt/hermes-tg-bridge/backend/.venv
 sudo /opt/hermes-tg-bridge/backend/.venv/bin/pip install '/opt/hermes-tg-bridge/backend[fast]'
 sudo install -d -o hermes-tg -g hermes-tg -m 0700 /var/lib/hermes-tg-bridge
-sudo install -d -o hermes-tg -g hermes-tg -m 2750 /var/lib/hermes-tg-bridge-media
+sudo install -d -o hermes-tg -g hermes-tg-media -m 2750 /var/lib/hermes-tg-bridge-media
 sudo install -d -o root -g hermes-tg -m 0750 /etc/hermes-tg-bridge
 ```
 
@@ -172,7 +174,7 @@ As an alternative, run `sudo -u hermes-tg sh /opt/hermes-tg-bridge/create_teleth
 Run these as the user that runs Hermes:
 
 ```bash
-sudo usermod -aG hermes-tg "$(id -un)"     # read inbound media; takes effect on next login/restart
+sudo usermod -aG hermes-tg-media "$(id -un)"     # read inbound media; takes effect on next login/restart
 cp -r /opt/hermes-tg-bridge/plugin/hermes-telegram-user ~/.hermes/plugins/
 hermes plugins enable hermes-telegram-user
 ```
@@ -380,3 +382,20 @@ Beyond the gateway's needs, the backend implements more Telegram operations:
 - managing contacts, groups, channels and permissions.
 
 All of them sit behind bearer auth and the backend policy. Privileged operations also need a write scope that includes `me` or `*`, so a normal DM policy gets `403`. `TELEGRAM_DISABLE_EXTENDED_API=1` turns them all off. The allowed set is an explicit list of core paths, so any new endpoint is blocked by default.
+
+## Migration: Hermes user in the `hermes-tg` group
+
+Earlier versions told you to add the Hermes user to `hermes-tg`, which lets it read `secret.env`. On an existing install:
+
+```bash
+sudo groupadd --system hermes-tg-media 2>/dev/null || true
+sudo usermod -aG hermes-tg-media hermes-tg
+sudo gpasswd -d <hermes user> hermes-tg
+sudo usermod -aG hermes-tg-media <hermes user>
+sudo chgrp -R hermes-tg-media /var/lib/hermes-tg-bridge-media
+sudo chmod 2750 /var/lib/hermes-tg-bridge-media
+sudo cp /opt/hermes-tg-bridge/deploy/hermes-tg-bridge.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl restart hermes-tg-bridge
+```
+
+Restart Hermes (new login) so it picks up the group. Consider rotating `TELEGRAM_API_HASH`, the API token and the session if the Hermes user was in `hermes-tg` for a while.
