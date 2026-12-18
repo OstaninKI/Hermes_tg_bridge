@@ -954,6 +954,15 @@ class TestBridgeClient(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await bridge.download_media_for_inbox("42", 8, output_path=str(target)))
             self.assertFalse(target.exists())
 
+    def test_oversized_media_stays_refused_when_unlink_fails(self) -> None:
+        from hermes_tg_bridge.client import _drop_if_over_cap
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict("os.environ", {"TELEGRAM_DM_MEDIA_MAX_BYTES": "100"}):
+            big = Path(tmpdir) / "big.bin"
+            big.write_bytes(b"x" * 101)
+            with patch.object(Path, "unlink", side_effect=PermissionError("nope")):
+                self.assertTrue(_drop_if_over_cap(big))
+
     async def test_download_media_cannot_overwrite_inbox_files_in_media_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             download_root = Path(tmpdir)

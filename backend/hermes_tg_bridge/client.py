@@ -347,10 +347,14 @@ def _drop_if_over_cap(saved: Any) -> bool:
     try:
         if not path.is_file() or path.stat().st_size <= limit:
             return False
+    except OSError:
+        logger.warning("Could not check the size of media %s", path, exc_info=True)
+        return False
+    try:
         path.unlink(missing_ok=True)
     except OSError:
-        logger.warning("Could not check or remove oversized media %s", path, exc_info=True)
-        return False
+        # Still report it as over the cap, so it is never handed to the agent.
+        logger.warning("Could not remove oversized media %s", path, exc_info=True)
     return True
 
 

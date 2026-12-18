@@ -179,7 +179,9 @@ class ResolvedPeerCache:
                 # cost an RPC and a warning on every poll. Deny is still checked per event.
                 logger.warning("Could not resolve username for %s; deny is checked per event", normalized)
                 async with self._lock:
-                    self._entries[normalized] = (time.monotonic() + self._ttl_sec, dict(numeric))
+                    current = self._entries.get(normalized)
+                    if not current or current[0] <= time.monotonic():  # keep a concurrent success
+                        self._entries[normalized] = (time.monotonic() + self._ttl_sec, dict(numeric))
                 return numeric
         return await self._resolve_cached(bridge, peer, normalized)
 
@@ -254,6 +256,8 @@ class DmInboxBroker:
         next poll; anything older is recovered from Telegram history anyway.
         # ponytail: a consumer that stops polling but keeps a cursor pins its senders'
         # events until maxlen evicts them; drop stale consumers if that ever matters.
+        # ponytail: over maxlen unserved messages inside the grace period still overflow
+        # the buffer (more recoveries); filter unserved senders in push if that ever happens.
         """
         now = time.monotonic() if now is None else now
 
@@ -2328,6 +2332,7 @@ async def poll_dm_inbox(request: Request, timeout_ms: int = 25000, limit: int = 
         timeout_ms = min(max(0, timeout_ms), 60_000)
         policy = await resolve_request_policy(request)
         allowed_senders = await _resolve_allowed_dm_senders(bridge, policy)
+        get_dm_broker().prune_acked(get_dm_cursor_store().all_cursors())
         if not allowed_senders:
             # Everything is denied by read.deny: nothing to deliver.
             return {"events": [], "consumer_id": _resolve_dm_consumer_id(policy)}
@@ -2342,7 +2347,6 @@ async def poll_dm_inbox(request: Request, timeout_ms: int = 25000, limit: int = 
         )
         cursor_map = cursor_store.get_consumer_cursors(consumer_id)
         broker = get_dm_broker()
-        broker.prune_acked(cursor_store.all_cursors())
         capped_limit = min(max(1, limit), 50)
         deny_keys = _dm_deny_keys(policy)
 

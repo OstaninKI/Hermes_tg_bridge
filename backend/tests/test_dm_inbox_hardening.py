@@ -402,3 +402,22 @@ class TestThirdReviewFixes(unittest.IsolatedAsyncioTestCase):
             out = await cache.resolve(bridge, "123", need_username=True)
         self.assertEqual(out["id"], "123")
         self.assertEqual(bridge.resolve_peer_identifiers.await_count, 1)
+
+    async def test_failed_lookup_does_not_overwrite_a_fresh_success(self) -> None:
+        import time as _time
+
+        from hermes_tg_bridge.server import ResolvedPeerCache
+
+        cache = ResolvedPeerCache()
+        cache._entries["123"] = (_time.monotonic() + 300, {"id": "123", "username": "alice", "peer": "123"})
+        bridge = AsyncMock()
+        bridge.resolve_peer_identifiers.side_effect = ValueError("boom")
+        cache._entries["123"] = (_time.monotonic() - 1, cache._entries["123"][1])  # expired -> lookup runs
+
+        async def succeed_meanwhile(peer):
+            cache._entries["123"] = (_time.monotonic() + 300, {"id": "123", "username": "alice", "peer": "123"})
+            raise ValueError("boom")
+
+        bridge.resolve_peer_identifiers.side_effect = succeed_meanwhile
+        await cache.resolve(bridge, "123", need_username=True)
+        self.assertEqual(cache._entries["123"][1]["username"], "alice")
