@@ -31,5 +31,6 @@
       "replyDelayMaxSec": 0.0
     }
   },
+  "_comment_tokenSha256": "Optional per profile: \"tokenSha256\": \"<sha256 hex of a bearer token>\" pins that token to the profile (header cannot pick another).",
   "_comment": "Replace '<your-telegram-user-id>' placeholders with actual Telegram user IDs before deploying"
 }

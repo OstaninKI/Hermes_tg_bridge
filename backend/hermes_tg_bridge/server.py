@@ -28,6 +28,8 @@ from hermes_tg_bridge.client import (
 )
 from hermes_tg_bridge.config import (
     PolicyStore,
+    apply_read_allow_narrowing,
+    token_sha256,
     load_config,
     parse_request_overrides,
     resolve_effective_policy,
@@ -510,15 +512,33 @@ async def _bridge_not_ready_handler(request: Request, exc: _BridgeNotReadyError)
     return JSONResponse(status_code=503, content=body)
 
 
-def _check_auth(request: Request, api_token: str | None) -> None:
-    if not api_token:
-        return
+def _check_auth(request: Request, api_token: str | None) -> str | None:
+    """Authenticate the bearer token; return the policy profile it is pinned to, if any.
+
+    The main API token is the operator token (any profile may be chosen). A token
+    whose sha256 matches a profile's ``tokenSha256`` is pinned to that profile.
+    """
+    store = _policy_store
+    profile_hashes = store.profile_token_hashes() if store is not None else {}
+    if not api_token and not profile_hashes:
+        return None
     auth = request.headers.get("Authorization", "")
     if not auth.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
     token = auth[7:].strip()
-    if not hmac.compare_digest(token, api_token):
+    if api_token and hmac.compare_digest(token, api_token):
+        return None
+    digest = token_sha256(token)
+    pinned: str | None = None
+    for pid, expected in profile_hashes.items():
+        if hmac.compare_digest(digest, expected):
+            pinned = pid
+    if pinned is None:
         raise HTTPException(status_code=401, detail="Invalid token")
+    requested = request.headers.get("X-Hermes-Policy-Profile")
+    if requested is not None and requested.strip() and requested.strip() != pinned:
+        raise HTTPException(status_code=403, detail="Token is bound to a different policy profile")
+    return pinned
 
 
 # Endpoints the Hermes gateway itself needs. Everything else counts as extended
@@ -553,11 +573,14 @@ async def auth_middleware(request: Request, call_next):
     # existing-but-disabled endpoint from a missing one by the status code.
     cfg = get_config()
     token = cfg.get("api_token")
-    if token:
-        try:
-            _check_auth(request, token)
-        except HTTPException as e:
-            return JSONResponse(status_code=e.status_code, content={"detail": e.detail})
+    request.state.pinned_profile = None
+    try:
+        request.state.pinned_profile = _check_auth(request, token)
+    except HTTPException as e:
+        return JSONResponse(status_code=e.status_code, content={"detail": e.detail})
+    except ValueError:
+        # Policy file unreadable or missing: fail closed.
+        return JSONResponse(status_code=503, content={"detail": "Policy unavailable"})
     if _EXTENDED_API_DISABLED and path not in CORE_API_PATHS:
         return JSONResponse(status_code=404, content={"detail": "Extended API disabled"})
     return await call_next(request)
@@ -820,6 +843,16 @@ def _source_entry_matches_policy(entry: dict, policy: dict) -> bool:
         normalized = _normalize_peer(value)
         if normalized and normalized in deny_keys:
             return False
+    allow = policy.get("read_allow_chat_ids")
+    if allow is not None:
+        allow_keys = {_normalize_peer(v) for v in allow}
+        if "*" not in allow_keys:
+            entry_keys = {
+                _normalize_peer(v) for v in (entry.get("peer_id"), entry.get("username"), entry.get("id"))
+            }
+            entry_keys.discard("")
+            if not (entry_keys & allow_keys):
+                return False
     return True
 
 
@@ -835,19 +868,27 @@ async def _apply_source_discovery(policy: dict) -> dict:
         exclude_peers=policy.get("sources_exclude_peers"),
         exclude_usernames=policy.get("sources_exclude_usernames"),
     )
-    if policy.get("read_allow_chat_ids") is None:
+    allow = policy.get("read_allow_chat_ids")
+    if allow is None:
         policy["read_allow_chat_ids"] = identifiers
-    else:
-        policy["read_allow_chat_ids"] = _dedupe_peers(
-            list(policy.get("read_allow_chat_ids") or []) + identifiers
-        )
+    elif allow:
+        policy["read_allow_chat_ids"] = _dedupe_peers(list(allow) + identifiers)
+    # An explicit empty allowlist stays empty: discovery must not widen it.
     return policy
 
 
 async def resolve_request_policy(request: Request) -> dict:
     overrides = parse_request_overrides(request.headers)
-    policy = resolve_effective_policy(get_config(), get_policy_store(), overrides)
-    return await _apply_source_discovery(policy)
+    pinned = getattr(request.state, "pinned_profile", None)
+    if pinned:
+        overrides["policy_profile"] = pinned
+    policy = resolve_effective_policy(
+        get_config(), get_policy_store(), overrides, defer_read_allow_narrowing=True
+    )
+    policy = await _apply_source_discovery(policy)
+    if "read_allow_from" in overrides:
+        policy = apply_read_allow_narrowing(policy, overrides["read_allow_from"])
+    return policy
 
 
 def _resolve_dm_consumer_id(policy: dict) -> str:

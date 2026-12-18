@@ -142,3 +142,47 @@ class TestExtendedApiGate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipIf(TestClient is None, "fastapi is not installed in this test environment")
+class TestProfileTokenBinding(unittest.TestCase):
+    def tearDown(self) -> None:
+        import hermes_tg_bridge.server as server
+
+        with patch.dict("os.environ", {"TELEGRAM_DISABLE_EXTENDED_API": "0"}, clear=False):
+            importlib.reload(server)
+
+    def _setup(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from hermes_tg_bridge.config import PolicyStore, token_sha256
+
+        client, server = _client(extended_disabled=False)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "policy.json"
+        path.write_text(json.dumps({"profiles": {"shared": {"tokenSha256": token_sha256("profile-tok")}, "other": {}}}))
+        server._policy_store = PolicyStore(str(path))
+        return client, server
+
+    def test_profile_token_is_pinned_to_its_profile(self) -> None:
+        from types import SimpleNamespace
+
+        client, server = self._setup()
+        seen = {}
+
+        async def fake_policy(request):
+            seen["pinned"] = request.state.pinned_profile
+            return {}
+
+        # /sources would need Telegram; capture pinning through request.state instead.
+        server.resolve_request_policy = fake_policy
+        h = {"Authorization": "Bearer profile-tok"}
+        client.get("/sources", headers=h)
+        self.assertEqual(seen.get("pinned"), "shared")
+        self.assertEqual(client.get("/me", headers={**h, "X-Hermes-Policy-Profile": "other"}).status_code, 403)
+        self.assertEqual(client.get("/me", headers={"Authorization": "Bearer wrong"}).status_code, 401)
+        operator = {"Authorization": "Bearer secret-token", "X-Hermes-Policy-Profile": "other"}
+        self.assertNotEqual(client.get("/me", headers=operator).status_code, 403)

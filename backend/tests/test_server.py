@@ -403,7 +403,7 @@ class TestSendMessageSafety(unittest.IsolatedAsyncioTestCase):
         _send_rate_limiter._timestamps.clear()
 
     def _make_request(self, idempotency_key: str | None = None) -> Mock:
-        request = Mock(spec=["url", "headers", "method"])
+        request = Mock(spec=["url", "headers", "method", "state"])
         headers = {}
         if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
@@ -545,7 +545,7 @@ class TestAuthMiddleware(unittest.IsolatedAsyncioTestCase):
         from hermes_tg_bridge.server import auth_middleware
         from unittest.mock import Mock
 
-        request = Mock(spec=["url", "headers", "method"])
+        request = Mock(spec=["url", "headers", "method", "state"])
         request.url.path = "/send_message"
         request.headers.get = Mock(return_value="")
 
@@ -613,3 +613,26 @@ class TestAuthMiddleware(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSourceDiscoveryNeverWidens(unittest.IsolatedAsyncioTestCase):
+    async def test_explicit_empty_allow_stays_empty_and_header_narrows_after_discovery(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        import hermes_tg_bridge.server as server
+
+        store = SimpleNamespace(allowed_identifiers=lambda **kw: ["10", "@disc"])
+        with patch.object(server, "_sync_sources_inventory", AsyncMock()), \
+             patch.object(server, "get_sources_store", return_value=store):
+            empty = await server._apply_source_discovery(
+                {"sources_auto_discover": True, "read_allow_chat_ids": []}
+            )
+            self.assertEqual(empty["read_allow_chat_ids"], [])
+            widened = await server._apply_source_discovery(
+                {"sources_auto_discover": True, "read_allow_chat_ids": ["5"]}
+            )
+            self.assertEqual(widened["read_allow_chat_ids"], ["5", "10", "@disc"])
+
+        narrowed = server.apply_read_allow_narrowing(widened, ["10"])
+        self.assertEqual(narrowed["read_allow_chat_ids"], ["10"])
