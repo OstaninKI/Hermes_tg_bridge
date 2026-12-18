@@ -298,7 +298,8 @@ State paths default to the directory of `TELEGRAM_POLICY_PATH`, or `~/.hermes/te
   - Read and write allowlists live in the backend policy. The plugin's `X-Hermes-Allow-From` / `X-Hermes-Write-To` headers can only **narrow** them (intersection), never widen them.
   - With `HERMES_TG_ALLOWED_USERS` set, Hermes never sends pairing codes to strangers from your personal account.
   - What an allowed contact can make the agent do is set in Hermes, per profile: see [What contacts may do](#what-contacts-may-do).
-- **Send limits:** an app-level rate limit (`TELEGRAM_MAX_SENDS_PER_MIN`) sits on top of FloodWait handling.
+- **Send limits:** an app-level rate limit (`TELEGRAM_MAX_SENDS_PER_MIN`) sits on top of FloodWait handling. Messages, reactions and deletions all count, and a long message counts once per Telegram message it splits into. Idempotency keys are scoped per endpoint and policy profile.
+- **2FA attempts:** `/auth/qr/2fa` accepts 5 passwords per QR login, then answers 429 until you start a new login with `/auth/qr/start`.
 - **Session:** the Telegram session is stored in a directory only the backend's service user can read.
 
 ## Legal and Telegram terms
