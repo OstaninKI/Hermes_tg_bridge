@@ -9,7 +9,7 @@ import re
 import time
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -147,6 +147,7 @@ class InboundDmEvent:
     sender_key: str
     message_id: int
     payload: dict[str, Any]
+    received_at: float = field(default_factory=time.monotonic)
 
 
 @dataclass(frozen=True)
@@ -174,7 +175,11 @@ class ResolvedPeerCache:
             try:
                 return await self._resolve_cached(bridge, peer, normalized)
             except Exception:
+                # Cache the failure too: a bare id Telethon cannot resolve would otherwise
+                # cost an RPC and a warning on every poll. Deny is still checked per event.
                 logger.warning("Could not resolve username for %s; deny is checked per event", normalized)
+                async with self._lock:
+                    self._entries[normalized] = (time.monotonic() + self._ttl_sec, dict(numeric))
                 return numeric
         return await self._resolve_cached(bridge, peer, normalized)
 
@@ -190,6 +195,9 @@ class ResolvedPeerCache:
             identifiers = await bridge.resolve_peer_identifiers(peer)
             self._entries[cache_key] = (now + self._ttl_sec, dict(identifiers))
             return dict(identifiers)
+
+
+UNSERVED_DM_EVENT_GRACE_SEC = 300.0
 
 
 class DmInboxBroker:
@@ -235,20 +243,28 @@ class DmInboxBroker:
         except TimeoutError:
             return
 
-    def prune_acked(self, all_cursors: dict[str, dict[str, int]]) -> None:
-        """Drop events that every consumer serving their sender has acked.
+    def prune_acked(self, all_cursors: dict[str, dict[str, int]], now: float | None = None) -> None:
+        """Drop events nobody still needs.
 
-        Without pruning the ring buffer stays full after maxlen messages and every
-        new one looks like an overflow, forcing a history recovery on each poll.
+        An event goes once every consumer serving its sender has acked it, or when no
+        consumer has a cursor for its sender for longer than the unserved grace period
+        (strangers, denied senders). Without this the ring buffer stays full and every
+        new message looks like an overflow, forcing a history recovery on each poll.
+        The grace period covers a newly allowed sender, whose cursor is seeded on the
+        next poll; anything older is recovered from Telegram history anyway.
         # ponytail: a consumer that stops polling but keeps a cursor pins its senders'
         # events until maxlen evicts them; drop stale consumers if that ever matters.
         """
-        def acked_by_all(event: InboundDmEvent) -> bool:
+        now = time.monotonic() if now is None else now
+
+        def droppable(event: InboundDmEvent) -> bool:
             positions = [c[event.sender_key] for c in all_cursors.values() if event.sender_key in c]
-            return bool(positions) and min(positions) >= event.message_id
+            if not positions:
+                return now - event.received_at > UNSERVED_DM_EVENT_GRACE_SEC
+            return min(positions) >= event.message_id
 
         self._events = deque(
-            [event for event in self._events if not acked_by_all(event)],
+            [event for event in self._events if not droppable(event)],
             maxlen=self._events.maxlen,
         )
 
@@ -615,6 +631,8 @@ async def auth_middleware(request: Request, call_next):
     # Re-login replaces the whole Telegram session: operator token only, never a profile token.
     if request.state.pinned_profile and path.startswith("/auth/"):
         return JSONResponse(status_code=403, content={"detail": "Operator token required"})
+    if _EXTENDED_API_DISABLED and path not in CORE_API_PATHS:
+        return JSONResponse(status_code=404, content={"detail": "Extended API disabled"})
     if not path.startswith("/auth/") and _policy_store is not None:
         # Every other endpoint resolves policy: answer 503 here instead of a 400/500 later.
         # /auth/* stays reachable with a broken policy file so the operator can still re-login.
@@ -622,8 +640,6 @@ async def auth_middleware(request: Request, call_next):
             _policy_store.resolve(None)
         except ValueError:
             return JSONResponse(status_code=503, content={"detail": "Policy unavailable"})
-    if _EXTENDED_API_DISABLED and path not in CORE_API_PATHS:
-        return JSONResponse(status_code=404, content={"detail": "Extended API disabled"})
     return await call_next(request)
 
 
@@ -2326,6 +2342,7 @@ async def poll_dm_inbox(request: Request, timeout_ms: int = 25000, limit: int = 
         )
         cursor_map = cursor_store.get_consumer_cursors(consumer_id)
         broker = get_dm_broker()
+        broker.prune_acked(cursor_store.all_cursors())
         capped_limit = min(max(1, limit), 50)
         deny_keys = _dm_deny_keys(policy)
 

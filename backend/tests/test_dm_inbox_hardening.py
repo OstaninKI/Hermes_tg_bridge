@@ -376,3 +376,29 @@ class TestSecondReviewFixes(unittest.IsolatedAsyncioTestCase):
             bridge=bridge, policy={}, allowed_senders=[_sender("123")], cursor_map={}, limit=10
         )
         self.assertEqual([(m["id"], m["sender_id"]) for m in out], [(5, "123")])
+
+
+@unittest.skipIf(DmInboxBroker is None, "fastapi is not installed in this test environment")
+class TestThirdReviewFixes(unittest.IsolatedAsyncioTestCase):
+    async def test_events_without_any_cursor_are_pruned_after_grace(self) -> None:
+        from hermes_tg_bridge.server import UNSERVED_DM_EVENT_GRACE_SEC
+
+        broker = DmInboxBroker(max_events=3)
+        await broker.push({"sender_id": "999", "id": 1})  # stranger: no consumer serves 999
+        await broker.push({"sender_id": "123", "id": 2})  # served, unacked
+        start = broker._events[0].received_at
+        broker.prune_acked({"a": {"123": 0}}, now=start + 1)
+        self.assertEqual(len(broker._events), 2)  # still inside the grace period
+        broker.prune_acked({"a": {"123": 0}}, now=start + UNSERVED_DM_EVENT_GRACE_SEC + 1)
+        self.assertEqual([e.message_id for e in broker._events], [2])
+
+    async def test_failed_username_resolution_is_cached(self) -> None:
+        from hermes_tg_bridge.server import ResolvedPeerCache
+
+        bridge = AsyncMock()
+        bridge.resolve_peer_identifiers.side_effect = ValueError("Cannot find any entity")
+        cache = ResolvedPeerCache()
+        for _ in range(3):
+            out = await cache.resolve(bridge, "123", need_username=True)
+        self.assertEqual(out["id"], "123")
+        self.assertEqual(bridge.resolve_peer_identifiers.await_count, 1)

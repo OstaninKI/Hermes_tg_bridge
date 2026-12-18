@@ -341,12 +341,16 @@ def _drop_if_over_cap(saved: Any) -> bool:
     # via progress_callback if one-file disk spikes ever matter.
     """
     limit = _dm_media_max_bytes()
-    if not (saved and limit and isinstance(saved, str)):
+    if not (saved and limit and isinstance(saved, (str, os.PathLike))):
         return False
     path = Path(saved)
-    if not path.is_file() or path.stat().st_size <= limit:
+    try:
+        if not path.is_file() or path.stat().st_size <= limit:
+            return False
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Could not check or remove oversized media %s", path, exc_info=True)
         return False
-    path.unlink(missing_ok=True)
     return True
 
 
@@ -1590,7 +1594,8 @@ class BridgeClient:
             file=output_path,
             action="download inbound media",
         )
-        if _drop_if_over_cap(saved):
+        # saved may be None even when a partial file landed at output_path: check that too.
+        if _drop_if_over_cap(saved or output_path):
             logger.info("Inbound DM media %s removed: larger than TELEGRAM_DM_MEDIA_MAX_BYTES", message_id)
             return None
         return saved

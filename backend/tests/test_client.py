@@ -930,6 +930,30 @@ class TestBridgeClient(unittest.IsolatedAsyncioTestCase):
                 await bridge.download_media("42", 72)
             self.assertFalse(target.exists())
 
+    async def test_media_cap_checks_path_objects_and_output_path_when_saved_is_none(self) -> None:
+        from hermes_tg_bridge.client import _drop_if_over_cap
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict("os.environ", {"TELEGRAM_DM_MEDIA_MAX_BYTES": "100"}):
+            big = Path(tmpdir) / "big.bin"
+            big.write_bytes(b"x" * 101)
+            self.assertTrue(_drop_if_over_cap(big))  # a Path, not a str
+            self.assertFalse(big.exists())
+
+            bridge = self.create_bridge(allow_chat_ids=["42"], media_download_root=tmpdir)
+            self.mock_tg.get_entity.return_value = SimpleNamespace(id=42, username="allowed")
+            self.mock_tg.get_messages.return_value = SimpleNamespace(
+                id=8, media=SimpleNamespace(), file=SimpleNamespace(size=None, mime_type=None, name=None)
+            )
+            target = Path(tmpdir) / "8.bin"
+
+            async def partial_download(message, file):
+                Path(file).write_bytes(b"x" * 101)
+                return None
+
+            self.mock_tg.download_media.side_effect = partial_download
+            self.assertIsNone(await bridge.download_media_for_inbox("42", 8, output_path=str(target)))
+            self.assertFalse(target.exists())
+
     async def test_download_media_cannot_overwrite_inbox_files_in_media_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             download_root = Path(tmpdir)

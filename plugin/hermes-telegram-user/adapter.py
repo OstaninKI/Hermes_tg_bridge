@@ -262,7 +262,11 @@ def _inside_media_root(path: Path) -> bool:
         resolved = path.resolve()
     except (OSError, RuntimeError):
         return False
-    for root in _media_roots():
+    try:
+        roots = _media_roots()
+    except (RuntimeError, KeyError, OSError):  # Path.home() without HOME
+        roots = [Path(DEFAULT_MEDIA_ROOT)]
+    for root in roots:
         try:
             resolved.relative_to(root.resolve())
             return True

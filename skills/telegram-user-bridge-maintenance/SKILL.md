@@ -1,7 +1,7 @@
 ---
 name: telegram-user-bridge-maintenance
 description: "Check and debug hermes-tg-bridge around a Hermes update, or when the Telegram user bridge misbehaves: no replies, a reply from the wrong profile, lost settings, cron results not delivered. Backup before, checklist after, where to look in the logs."
-version: 1.2.0
+version: 1.2.1
 author: OstaninKI
 license: MIT
 platforms: [linux]
@@ -185,7 +185,8 @@ Hermes logs: `$HOME/.hermes/logs/`. Backend logs: `journalctl -u hermes-tg-bridg
 | `Hermes gateway API changed, plugin needs an update` | Hermes classes the plugin imports are gone or renamed. Plugin not loaded. |
 | `Hermes register_platform() API changed` | Hermes no longer accepts an argument the plugin passes. Plugin not loaded. |
 | `bridge health check failed` | Backend down or wrong `HERMES_TG_BRIDGE_URL`. |
-| `bridge rejected our token` | Token in `.env` differs from `secret.env`. |
+| `bridge rejected our token` | `HERMES_TG_BRIDGE_API_TOKEN` in `.env` matches neither the operator token in `secret.env` nor any `tokenSha256` in `policy.json` (since setup 1.6.0 the plugin uses its own pinned token, so `.env` and `secret.env` differ on purpose). |
+| `bridge_profile_mismatch` | The plugin token is pinned to another profile than `HERMES_TG_POLICY_PROFILE`. |
 | `inbound (…) handed to Hermes` | Message passed to Hermes. Routing is Hermes' job from here. |
 | `sent to <id>` / `send to <id> failed` | Reply or cron result left through the live adapter. |
 | `standalone (cron) send …` | Cron delivery when no gateway runs in-process. |
