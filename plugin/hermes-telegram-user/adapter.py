@@ -238,11 +238,14 @@ def _sanitize_inbound_text(text: str) -> str:
 
     NFKC folds fullwidth/compatibility lookalikes (and NBSP) to plain forms and
     category-Cf characters (zero-width space/joiner, BOM, ...) are dropped first,
-    so those tricks cannot slip a hint past the match.
+    so those tricks cannot slip a hint past the match. Text without a fake hint is
+    returned untouched: stripping Cf everywhere would break ZWJ emoji sequences.
     """
-    text = unicodedata.normalize("NFKC", text)
-    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
-    return _FAKE_HINT_RE.sub("[TG", text)
+    folded = unicodedata.normalize("NFKC", text)
+    folded = "".join(ch for ch in folded if unicodedata.category(ch) != "Cf")
+    if not _FAKE_HINT_RE.search(folded):
+        return text
+    return _FAKE_HINT_RE.sub("[TG", folded)
 
 
 def _inside_media_root(path: Path) -> bool:

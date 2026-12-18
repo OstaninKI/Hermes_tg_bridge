@@ -1118,15 +1118,24 @@ def test_media_outside_root_is_skipped(tmp_path, monkeypatch):
     root.mkdir()
     monkeypatch.setenv("HERMES_TG_MEDIA_ROOT", str(root))
     inside = root / "ok.jpg"
-    inside.write_bytes(b"ok")
+    inside.write_bytes(b"\xff\xd8\xff\xdbfake-jpeg")
     outside = tmp_path / "secret.txt"
     outside.write_bytes(b"secret")
     sneaky = root / ".." / "secret.txt"
 
     adapter = TelegramUserAdapter(AdapterConfig(), bridge=RecordingBridge())
     event = {"id": 9, "sender_id": "1", "text": "x", "has_media": True,
-             "media_paths": [str(outside), str(sneaky), str(inside)]}
+             "mime_type": "image/jpeg", "media_paths": [str(outside), str(sneaky), str(inside)]}
     message = adapter.event_to_message(event)
     asyncio.run(adapter._attach_media(event, message))
 
-    assert [Path(p).name for p in message.media_urls] == ["ok.jpg"]
+    # Real Hermes copies into its cache under a new name, so compare bytes, not names.
+    assert len(message.media_urls) == 1
+    assert Path(message.media_urls[0]).read_bytes() == inside.read_bytes()
+
+
+def test_sanitize_leaves_ordinary_text_untouched():
+    from adapter import _sanitize_inbound_text
+
+    family = "\U0001F468\u200d\U0001F469\u200d\U0001F467 ½"
+    assert _sanitize_inbound_text(family) == family
