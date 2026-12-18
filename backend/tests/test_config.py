@@ -143,7 +143,7 @@ class TestConfigHelpers(unittest.TestCase):
                 config,
                 PolicyStore(str(policy_file)),
                 {
-                    "reply_delay_sec": 0.25,
+                    "reply_delay_sec": 5.0,
                     "read_allow_chat_ids": ["attacker"],
                     "read_deny_chat_ids": ["blocked"],
                     "write_allow_chat_ids": ["attacker"],
@@ -152,7 +152,7 @@ class TestConfigHelpers(unittest.TestCase):
             )
 
             self.assertEqual(effective["policy_profile"], "owner")
-            self.assertEqual(effective["reply_delay_sec"], 0.25)
+            self.assertEqual(effective["reply_delay_sec"], 5.0)
             self.assertEqual(effective["read_allow_chat_ids"], ["me", "-1001"])
             self.assertEqual(effective["write_allow_chat_ids"], ["me"])
             self.assertEqual(effective["read_deny_chat_ids"], [])
@@ -368,3 +368,31 @@ class TestNumericEnvDefaults(unittest.TestCase):
             self.assertEqual(load_config()["dm_inbox_backfill"], "unread")
         with patch.dict(os.environ, {"TELEGRAM_DM_INBOX_BACKFILL": "none"}, clear=True):
             self.assertEqual(load_config()["dm_inbox_backfill"], "none")
+
+
+class TestPolicySecurityHardening(unittest.TestCase):
+    def test_missing_configured_policy_file_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = PolicyStore(str(Path(temp_dir) / "nope.json"))
+            with self.assertRaises(ValueError):
+                store.resolve(None)
+        self.assertEqual(PolicyStore(None).resolve(None), {})
+
+    def test_reply_delay_headers_only_raise_reject_nonfinite_and_cap(self) -> None:
+        config = {**_base_config(), "reply_delay_sec": 5.0}
+        store = PolicyStore(None)
+        lowered = resolve_effective_policy(config, store, parse_request_overrides({"X-Hermes-Reply-Delay-Sec": "0"}))
+        self.assertEqual(lowered["reply_delay_sec"], 5.0)
+        raised = resolve_effective_policy(config, store, parse_request_overrides({"X-Hermes-Reply-Delay-Sec": "9999"}))
+        self.assertEqual(raised["reply_delay_sec"], 60.0)
+        for bad in ("inf", "nan", "-inf"):
+            with self.assertRaises(ValueError):
+                parse_request_overrides({"X-Hermes-Reply-Delay-Max-Sec": bad})
+
+    def test_profile_token_hashes(self) -> None:
+        from hermes_tg_bridge.config import token_sha256
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "policy.json"
+            path.write_text(json.dumps({"profiles": {"a": {"tokenSha256": token_sha256("tok").upper()}, "b": {}}}))
+            self.assertEqual(PolicyStore(str(path)).profile_token_hashes(), {"a": token_sha256("tok")})

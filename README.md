@@ -137,6 +137,10 @@ TELEGRAM_BRIDGE_API_TOKEN=<generated token>
 
 Copy [deploy/policy.json.example](deploy/policy.json.example) to `/etc/hermes-tg-bridge/policy.json` (`root:hermes-tg`, mode 0640). Under `profiles.dm_inbox`, list the Telegram ids or `@usernames` that may DM the agent (`read.allow`) and that the agent may reply to (`write.allow`). The backend rejects everyone else.
 
+If `TELEGRAM_POLICY_PATH` is set but the file does not exist, the backend refuses requests (fail closed) instead of running without restrictions.
+
+To bind a client to one profile, add `"tokenSha256": "<sha256 hex of a token>"` to that profile (`printf %s "$TOKEN" | shasum -a 256`). Such a token authenticates only as that profile: a request without `X-Hermes-Policy-Profile` uses it, and naming another profile returns 403. `TELEGRAM_BRIDGE_API_TOKEN` stays the operator token and may pick any profile. Without any `tokenSha256` nothing changes.
+
 ### 4. Start the backend
 
 ```bash
@@ -299,6 +303,8 @@ State paths default to the directory of `TELEGRAM_POLICY_PATH`, or `~/.hermes/te
 - **Network:** the backend binds to `127.0.0.1` only and requires the bearer token. Running without one needs an explicit `TELEGRAM_BRIDGE_ALLOW_NO_TOKEN=1`.
 - **Access policy:**
   - Read and write allowlists live in the backend policy. The plugin's `X-Hermes-Allow-From` / `X-Hermes-Write-To` headers can only **narrow** them (intersection), never widen them.
+  - `X-Hermes-Reply-Delay-Sec` / `-Max-Sec` can only **raise** the delay set by the policy, are capped at 60 s, and non-finite values (`inf`, `nan`) are rejected with 400.
+  - `sources.autoDiscover` adds discovered chats only to a non-empty `read.allow` (or fills an unset one); an explicit `[]` stays empty. `X-Hermes-Allow-From` narrows after discovery, and `/sources` honours the read allowlist.
   - With `HERMES_TG_ALLOWED_USERS` set, Hermes never sends pairing codes to strangers from your personal account.
   - What an allowed contact can make the agent do is set in Hermes, per profile: see [What contacts may do](#what-contacts-may-do).
 - **Send limits:** an app-level rate limit (`TELEGRAM_MAX_SENDS_PER_MIN`) sits on top of FloodWait handling. Messages, reactions and deletions all count, and a long message counts once per Telegram message it splits into. Idempotency keys are scoped per endpoint and policy profile.

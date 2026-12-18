@@ -1,7 +1,9 @@
 """Configuration from environment, policy files, and request overrides."""
 
+import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any, Mapping
@@ -261,10 +263,16 @@ class PolicyStore:
         self._mtime_ns: int | None = None
 
     def _load(self) -> dict[str, Any]:
-        if self._path is None or not self._path.exists():
+        if self._path is None:
             self._cache = {}
             self._mtime_ns = None
             return self._cache
+        if not self._path.exists():
+            # Fail closed: a configured-but-missing policy file must not silently
+            # drop every restriction the operator meant to apply.
+            self._cache = {}
+            self._mtime_ns = None
+            raise ValueError(f"Policy file {self._path} does not exist")
 
         stat = self._path.stat()
         if self._mtime_ns == stat.st_mtime_ns:
@@ -279,6 +287,19 @@ class PolicyStore:
         self._cache = data
         self._mtime_ns = stat.st_mtime_ns
         return self._cache
+
+    def profile_token_hashes(self) -> dict[str, str]:
+        """Map profile id -> lowercase sha256 hex declared as ``tokenSha256``."""
+        profiles = self._load().get("profiles", {})
+        if not isinstance(profiles, dict):
+            return {}
+        out: dict[str, str] = {}
+        for pid, profile in profiles.items():
+            if isinstance(profile, dict) and isinstance(profile.get("tokenSha256"), str):
+                digest = profile["tokenSha256"].strip().lower()
+                if digest:
+                    out[str(pid)] = digest
+        return out
 
     def resolve(self, profile_id: str | None) -> dict[str, Any]:
         data = self._load()
@@ -300,6 +321,27 @@ class PolicyStore:
         return _deep_merge_dicts(defaults, profile)
 
 
+MAX_REPLY_DELAY_SEC = 60.0
+
+
+def _parse_delay_header(raw: str, key: str) -> float:
+    value = _parse_float(raw, key)
+    if not math.isfinite(value):
+        raise ValueError(f"Invalid {key}: {raw!r}")
+    return min(max(0.0, value), MAX_REPLY_DELAY_SEC)
+
+
+def token_sha256(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def apply_read_allow_narrowing(policy: dict[str, Any], header_allow: list[str]) -> dict[str, Any]:
+    """Narrow the (possibly discovery-widened) read allowlist by the request header."""
+    policy = dict(policy)
+    policy["read_allow_chat_ids"] = _narrow_allowlist(policy.get("read_allow_chat_ids"), header_allow)
+    return policy
+
+
 def parse_request_overrides(headers: Mapping[str, str]) -> dict[str, Any]:
     """Parse optional backend policy overrides from HTTP headers."""
     policy_profile = _get_header(headers, HEADER_POLICY_PROFILE)
@@ -314,9 +356,9 @@ def parse_request_overrides(headers: Mapping[str, str]) -> dict[str, Any]:
     if policy_profile is not None:
         overrides["policy_profile"] = policy_profile.strip() or None
     if reply_delay_raw is not None:
-        overrides["reply_delay_sec"] = max(0.0, _parse_float(reply_delay_raw, "reply delay"))
+        overrides["reply_delay_sec"] = _parse_delay_header(reply_delay_raw, "reply delay")
     if reply_delay_max_raw is not None:
-        overrides["reply_delay_max_sec"] = max(0.0, _parse_float(reply_delay_max_raw, "reply delay max"))
+        overrides["reply_delay_max_sec"] = _parse_delay_header(reply_delay_max_raw, "reply delay max")
     if allow_from_raw is not None:
         overrides["read_allow_from"] = _parse_id_list(allow_from_raw)
     if deny_from_raw is not None:
@@ -332,8 +374,15 @@ def resolve_effective_policy(
     config: dict[str, Any],
     policy_store: PolicyStore,
     request_overrides: Mapping[str, Any] | None = None,
+    *,
+    defer_read_allow_narrowing: bool = False,
 ) -> dict[str, Any]:
-    """Merge env config, policy file, and request overrides into one effective policy."""
+    """Merge env config, policy file, and request overrides into one effective policy.
+
+    With ``defer_read_allow_narrowing`` the ``X-Hermes-Allow-From`` header is not
+    applied here; the caller applies it with ``apply_read_allow_narrowing`` after
+    source discovery so the header can always narrow the final allowlist.
+    """
     request_overrides = dict(request_overrides or {})
     profile_id = request_overrides.get("policy_profile")
     if profile_id is None:
@@ -387,14 +436,19 @@ def resolve_effective_policy(
         if "excludeUsernames" in sources_policy:
             merged["sources_exclude_usernames"] = list(sources_policy["excludeUsernames"] or [])
 
+    # Headers may only raise the delay, never lower what the policy sets.
     for key in (
         "reply_delay_sec",
         "reply_delay_max_sec",
     ):
-        if key in request_overrides:
-            merged[key] = request_overrides[key]
+        if key in request_overrides and request_overrides[key] is not None:
+            base = merged.get(key)
+            merged[key] = max(base, request_overrides[key]) if base is not None else request_overrides[key]
+    for key in ("reply_delay_sec", "reply_delay_max_sec"):
+        if merged.get(key) is not None:
+            merged[key] = min(float(merged[key]), MAX_REPLY_DELAY_SEC)
 
-    if "read_allow_from" in request_overrides:
+    if "read_allow_from" in request_overrides and not defer_read_allow_narrowing:
         merged["read_allow_chat_ids"] = _narrow_allowlist(
             merged.get("read_allow_chat_ids"), request_overrides["read_allow_from"]
         )
