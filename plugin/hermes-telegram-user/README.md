@@ -16,7 +16,7 @@ Connects Hermes to a live Telegram user account through the `hermes-tg-bridge` b
 - `HERMES_TG_BRIDGE_URL`: backend URL, default `http://127.0.0.1:8765`;
 - `HERMES_TG_BRIDGE_API_TOKEN`: bearer token for the backend (required);
 - `HERMES_TG_POLICY_PROFILE`: backend policy profile, default `dm_inbox`;
-- `HERMES_TG_ALLOWED_USERS`: comma-separated Telegram ids/usernames allowed to reach the agent;
+- `HERMES_TG_ALLOWED_USERS`: comma-separated Telegram ids/usernames allowed to reach the agent; unset means no narrowing, set but empty means no one;
 - `HERMES_TG_ALLOW_ALL_USERS`: `true`/`false`, default `false`;
 - `HERMES_TG_WRITE_TO`: comma-separated ids/usernames the backend may send to, default the same list as `HERMES_TG_ALLOWED_USERS`; set but empty means no one;
 - `HERMES_TG_DENY_FROM`: comma-separated ids/usernames whose DMs the backend must not deliver;
@@ -25,7 +25,8 @@ Connects Hermes to a live Telegram user account through the `hermes-tg-bridge` b
 - `HERMES_TG_MARK_READ_ON_INBOUND`: `true`/`false`, default `true`;
 - `HERMES_TG_TYPING_WHILE_REPLYING`: `true`/`false`, default `true`;
 - `HERMES_TG_POLL_TIMEOUT_MS`: default `25000`;
-- `HERMES_TG_POLL_INTERVAL_MS`: default `1500`.
+- `HERMES_TG_POLL_INTERVAL_MS`: default `1500`;
+- `HERMES_TG_MEDIA_ROOT`: directory the adapter accepts inbound media files from, default `/var/lib/hermes-tg-bridge-media`; paths the backend reports outside it are skipped with a warning.
 
 `gateway.platforms.telegram_user.extra` in `config.yaml` can provide the same settings as fallbacks; env vars win.
 
