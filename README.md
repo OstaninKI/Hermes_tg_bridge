@@ -132,7 +132,7 @@ Create `/etc/hermes-tg-bridge/secret.env` (`root:hermes-tg`, mode 0640):
 ```ini
 TELEGRAM_API_ID=123456
 TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
-TELEGRAM_BRIDGE_API_TOKEN=<generated token>
+TELEGRAM_BRIDGE_API_TOKEN=<operator token>
 ```
 
 Copy [deploy/policy.json.example](deploy/policy.json.example) to `/etc/hermes-tg-bridge/policy.json` (`root:hermes-tg`, mode 0640). Under `profiles.dm_inbox`, list the Telegram ids or `@usernames` that may DM the agent (`read.allow`) and that the agent may reply to (`write.allow`). The backend rejects everyone else. Pin the plugin token to that profile: set `profiles.dm_inbox.tokenSha256` to the output of `printf %s "$PLUGIN_TOKEN" | shasum -a 256` (see below). An explicit `read.allow: []` means "deliver nothing": the DM inbox returns no events instead of an error.
@@ -159,7 +159,7 @@ Without a session yet, `/health` returns `{"status":"needs_reauth", ...}`. That 
 Log in by QR through the running backend. You need the QR on one screen and the Telegram app on your phone.
 
 ```bash
-TOKEN=<generated token>
+TOKEN=<operator token>   # /auth/* refuses profile tokens
 curl -s -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8765/auth/qr/start
 curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8765/auth/qr   # qr_ascii, qr_png_b64, qr_url
 ```
