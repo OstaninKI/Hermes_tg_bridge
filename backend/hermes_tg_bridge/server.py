@@ -550,14 +550,15 @@ def _check_auth(request: Request, api_token: str | None) -> str | None:
     # policy file never locks the operator out of /auth/qr (re-login).
     if api_token and has_bearer and hmac.compare_digest(token, api_token):
         return None
-    if not api_token and not has_bearer:
-        # TELEGRAM_BRIDGE_ALLOW_NO_TOKEN=1: no-auth mode stays no-auth even when profiles
-        # declare tokenSha256; such tokens only pin a profile for callers that send them.
+    store = _policy_store
+    profile_hashes = store.profile_token_hashes() if store is not None else {}  # ValueError -> 503
+    if not api_token and not profile_hashes and not has_bearer:
+        # TELEGRAM_BRIDGE_ALLOW_NO_TOKEN=1 with no profile tokens: anonymous access by opt-in.
+        # Once any profile declares tokenSha256, a token is required: otherwise omitting it
+        # would bypass the pinning.
         return None
     if not has_bearer:
         raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
-    store = _policy_store
-    profile_hashes = store.profile_token_hashes() if store is not None else {}
     digest = token_sha256(token)
     pinned: str | None = None
     for pid, expected in profile_hashes.items():

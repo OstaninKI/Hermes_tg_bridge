@@ -218,7 +218,7 @@ class TestPolicyUnavailable(unittest.TestCase):
         self.assertNotEqual(client.get("/auth/qr/status", headers=h).status_code, 503)
         self.assertEqual(client.get("/me", headers={"Authorization": "Bearer other"}).status_code, 503)
 
-    def test_no_token_mode_stays_open_with_profile_tokens(self) -> None:
+    def test_no_token_mode_requires_a_token_once_profiles_declare_one(self) -> None:
         import json
         import tempfile
         from pathlib import Path
@@ -232,4 +232,7 @@ class TestPolicyUnavailable(unittest.TestCase):
         path = Path(tmp.name) / "policy.json"
         path.write_text(json.dumps({"profiles": {"p": {"tokenSha256": token_sha256("t")}}}))
         server._policy_store = PolicyStore(str(path))
-        self.assertNotEqual(client.get("/auth/qr/status").status_code, 401)
+        # Omitting the token must not bypass profile pinning.
+        self.assertEqual(client.get("/me").status_code, 401)
+        server._policy_store = PolicyStore(None)
+        self.assertNotEqual(client.get("/me").status_code, 401)
