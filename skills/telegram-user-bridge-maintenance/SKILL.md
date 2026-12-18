@@ -200,28 +200,31 @@ If the update broke the plugin and no plugin update exists yet: roll Hermes back
 
 The privileged part lives in a script in the repository, `deploy/update-bridge.sh`, not in this skill. It deletes nothing: it stops the service, moves the running tree (with its `.venv`) aside as `/opt/hermes-tg-bridge.bak-<stamp>`, installs the new tree with a fresh `.venv`, checks `/health`, and rolls back by itself if any step fails. The Telegram session and state in `/var/lib/hermes-tg-bridge` are not touched.
 
-**1. Get the new code and show what changes** (no root needed, nothing is replaced yet):
+**1. Pin the commit and show what changes** (no root needed, nothing is replaced yet):
 
 ```bash
-T=$(mktemp -d); curl -fsSL https://github.com/OstaninKI/Hermes_tg_bridge/archive/main.tar.gz | tar -xz -C "$T"
-N="$T/Hermes_tg_bridge-main"; diff -rq --exclude=.venv --exclude=.git --exclude=__pycache__ /opt/hermes-tg-bridge "$N"
+SHA=$(git ls-remote https://github.com/OstaninKI/Hermes_tg_bridge main | cut -f1); echo "$SHA"
+T=$(mktemp -d); git -C "$T" init -q && git -C "$T" fetch -q --depth 1 https://github.com/OstaninKI/Hermes_tg_bridge "$SHA" && git -C "$T" checkout -q --detach FETCH_HEAD
+N="$T"; diff -rq --exclude=.venv --exclude=.git --exclude=__pycache__ /opt/hermes-tg-bridge "$N"
 ```
 
-For a fixed version instead of `main`, use `archive/<commit or tag>.tar.gz` and pass the same ref to the script below. Show the user the changes, and the full script `"$N/deploy/update-bridge.sh"` if they want to review it. Wait for their OK.
+For a tagged version, resolve the tag to its commit with `git ls-remote` instead of `main`. The script accepts only a full 40-hex commit SHA, never a branch or tag name. Show the user the SHA and the changes, and the full script `"$N/deploy/update-bridge.sh"` if they want to review it. Wait for their OK.
 
 **2. Update the backend** with the script from the **new** code you just showed (root; with `SUDO_NO`, give the user the command to run over SSH):
 
 ```bash
-sudo sh "$N/deploy/update-bridge.sh" update main
+sudo sh "$N/deploy/update-bridge.sh" update "$SHA"
 ```
 
-It prints `UPDATED ...` with the exact rollback command, or `update failed, rolling back` and then `ROLLED_BACK ...`. Write the backup path into your reply, because shell variables do not survive a restart.
+It prints `UPDATED ...` with the exact rollback command, or `update failed, rolling back` and then `ROLLED_BACK ...`. Write the SHA and the backup path into your reply, because shell variables do not survive a restart.
 
 Manual rollback later, if the new backend misbehaves:
 
 ```bash
 sudo sh /opt/hermes-tg-bridge/deploy/update-bridge.sh rollback /opt/hermes-tg-bridge.bak-<stamp>
 ```
+
+If the Hermes user is still in the `hermes-tg` group (older install), run the README section "Migration: Hermes user in the `hermes-tg` group" and re-copy the service file.
 
 **3. Swap the plugin.** The old copy moves to the backups folder, outside `plugins/`, so Hermes does not load it twice:
 

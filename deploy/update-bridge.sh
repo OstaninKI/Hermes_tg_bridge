@@ -1,7 +1,11 @@
 #!/bin/sh
-# Update the backend in /opt/hermes-tg-bridge from a GitHub archive, or roll it back.
+# Update the backend in /opt/hermes-tg-bridge from a pinned git commit, or roll it back.
 #
-#   sudo sh update-bridge.sh update [ref]          ref: branch, tag or commit (default: main)
+#   sudo sh update-bridge.sh update <40-hex-commit-sha>
+#
+# The commit is fetched with git and checked out exactly; a branch or tag name is
+# refused, so what runs as root is the commit you reviewed. Resolve a ref first:
+#   git ls-remote https://github.com/OstaninKI/Hermes_tg_bridge main
 #   sudo sh update-bridge.sh rollback <backup-dir>
 #
 # Nothing is deleted. The running tree, with its .venv, is moved aside as
@@ -12,7 +16,7 @@
 set -eu
 
 APP=${HERMES_TG_BRIDGE_APP:-/opt/hermes-tg-bridge}
-REPO=https://github.com/OstaninKI/Hermes_tg_bridge
+REPO=https://github.com/OstaninKI/Hermes_tg_bridge.git
 SERVICE=hermes-tg-bridge
 STAMP=$(date +%Y%m%d-%H%M%S)
 
@@ -41,10 +45,18 @@ rollback() {
 }
 
 update() {
-    ref=${1:-main}
+    ref=${1:-}
+    case $ref in
+        *[!0-9a-f]*|"") echo "update needs a full 40-hex commit SHA, got: '$ref'" >&2; exit 2 ;;
+    esac
+    [ ${#ref} -eq 40 ] || { echo "update needs a full 40-hex commit SHA, got: '$ref'" >&2; exit 2; }
     tmp=$(mktemp -d)
-    curl -fsSL "$REPO/archive/$ref.tar.gz" | tar -xz -C "$tmp"
-    new=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d)
+    new="$tmp/src"
+    git init -q "$new"
+    git -C "$new" fetch -q --depth 1 "$REPO" "$ref"
+    git -C "$new" checkout -q --detach FETCH_HEAD
+    [ "$(git -C "$new" rev-parse HEAD)" = "$ref" ] || { echo "fetched commit does not match $ref" >&2; exit 2; }
+    rm -rf "$new/.git"
     [ -f "$new/backend/pyproject.toml" ] || { echo "unexpected archive layout in $tmp" >&2; exit 2; }
 
     # Stage next to APP, so the swap below is a rename on one filesystem.
@@ -73,7 +85,7 @@ update() {
 
 [ "$(id -u)" = 0 ] || { echo "run as root (sudo)" >&2; exit 2; }
 case ${1:-} in
-    update) update "${2:-main}" ;;
+    update) update "${2:-}" ;;
     rollback) [ -n "${2:-}" ] || { echo "usage: $0 rollback <backup-dir>" >&2; exit 2; }; rollback "$2" ;;
-    *) echo "usage: $0 update [ref] | rollback <backup-dir>" >&2; exit 2 ;;
+    *) echo "usage: $0 update <commit-sha> | rollback <backup-dir>" >&2; exit 2 ;;
 esac
