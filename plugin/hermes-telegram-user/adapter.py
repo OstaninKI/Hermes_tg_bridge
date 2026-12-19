@@ -6,6 +6,8 @@ import inspect
 import logging
 import os
 import re
+import stat
+import tempfile
 import unicodedata
 import uuid
 from collections import OrderedDict
@@ -14,6 +16,7 @@ from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -435,6 +438,46 @@ def build_policy_headers(config: AdapterConfig) -> dict[str, str]:
     return headers
 
 
+def _voice_roots(home: Path) -> tuple[Path, ...]:
+    """Where Hermes leaves audio meant for delivery."""
+    return (
+        home / "cache",
+        home / "audio_cache",  # get_hermes_dir() keeps using a populated legacy directory
+        Path(tempfile.gettempdir()) / "hermes_voice",  # auto-TTS: build_auto_tts_output_path()
+    )
+
+
+def _read_voice(path: Path, roots: tuple[Path, ...]) -> bytes:
+    # Hermes hands over resolved paths, so a symlinked home must be resolved as well.
+    path = path.resolve()
+    root = next((r for r in (item.resolve() for item in roots) if path.is_relative_to(r)), None)
+    if root is None:
+        raise ValueError("Voice file outside the Hermes audio directories")
+    parts = path.relative_to(root).parts
+    if not parts or path.suffix.lower() not in {".ogg", ".opus", ".oga"}:
+        raise ValueError("Expected an Ogg Opus voice file")
+    # Walk relative to pinned directories; never follow links or block on a FIFO.
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    directory = os.open(root, flags | os.O_DIRECTORY)
+    try:
+        for name in parts[:-1]:
+            child = os.open(name, flags | os.O_DIRECTORY, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=directory)
+    finally:
+        os.close(directory)
+    limit = 8 * 1024 * 1024
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+            raise ValueError("Expected a regular voice file up to 8 MiB")
+        audio = stream.read(limit + 1)
+    if len(audio) > limit or not audio.startswith(b"OggS") or audio[28:36] != b"OpusHead":
+        raise ValueError("Expected Ogg Opus up to 8 MiB")
+    return audio
+
+
 class BridgeClient:
     def __init__(self, config: AdapterConfig) -> None:
         self.config = config
@@ -487,6 +530,18 @@ class BridgeClient:
             json={"peer": peer, "text": text, "reply_to": reply_to},
             headers=headers,
             timeout=self.write_timeout,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def send_voice(self, peer, audio: bytes, caption, reply_to, key: str) -> Any:
+        params = {"peer": str(peer)}
+        if reply_to is not None:
+            params["reply_to"] = str(reply_to)
+        response = await self.client.post(
+            "/dm/voice", params=params, content=audio, timeout=self.write_timeout,
+            headers={**self.headers, "Content-Type": "audio/ogg", "Idempotency-Key": key,
+                     "X-Voice-Caption": quote(caption or "")},
         )
         response.raise_for_status()
         return response.json()
@@ -828,8 +883,8 @@ class TelegramUserAdapter(BasePlatformAdapter):
                 kind = "video circle" if event.get("is_video_note") else "voice message"
                 message.text = f'[Telegram {kind}, transcribed successfully. Reply to what it says.]\n"{transcript}"'
             if transcript and event.get("is_voice_note"):
-                # Already text: handing Hermes the audio would rerun its STT, and VOICE would ask
-                # for a spoken reply this adapter cannot send.
+                # Already text: handing Hermes the audio would rerun its STT. TEXT also keeps
+                # voice.auto_tts from speaking the reply; the agent can still send a voice note.
                 message.message_type = MessageType.TEXT
             else:
                 await self._attach_media(event, message, speech_to_stt=not transcript)
@@ -922,6 +977,39 @@ class TelegramUserAdapter(BasePlatformAdapter):
             raw_response=payload,
             continuation_message_ids=continuation,
         )
+
+    async def send_voice(
+        self, chat_id: str, audio_path: str, caption: str | None = None,
+        reply_to: str | None = None, metadata: dict[str, Any] | None = None, **kwargs,
+    ) -> SendResult:
+        try:
+            # Attachment delivery can run in the gateway launch scope, not the routed home.
+            resolve = getattr(getattr(self, "gateway_runner", None), "_resolve_profile_home_for_source", None)
+            if callable(resolve):
+                source = self.build_source(chat_id=str(chat_id), user_id=str(chat_id), chat_type="dm")
+                if getattr(source, "profile_route_rejected", False):
+                    raise ValueError("Voice destination profile rejected")
+                home = Path(resolve(source))
+            else:
+                from hermes_constants import get_hermes_home
+
+                home = Path(get_hermes_home())
+            audio = await asyncio.to_thread(_read_voice, Path(audio_path), _voice_roots(home))
+            target = int(reply_to) if reply_to else None
+            signature = f"voice:{hashlib.sha256(audio).hexdigest()}:{caption or ''}"
+            key = self._idempotency_key(chat_id, signature, target)
+            payload = await self.bridge.send_voice(chat_id, audio, caption, target, key)
+            if not payload.get("ok") or not payload.get("message_id"):
+                raise ValueError("Missing voice delivery confirmation")
+            logger.info("[telegram_user] sent voice to %s (message %s)", chat_id, payload["message_id"])
+            return SendResult(success=True, message_id=str(payload["message_id"]), raw_response=payload)
+        except OSError:
+            failure = SendResult(success=False, error="Cannot open the voice file")
+        except Exception as exc:
+            failure = _send_failure(exc)
+        # Hermes drops this result on its streaming path, so the reason must be logged here.
+        logger.warning("[telegram_user] voice to %s failed: %s", chat_id, failure.error)
+        return failure
 
     async def send_typing(self, chat_id: Any, metadata: dict[str, Any] | None = None) -> None:
         if not self.adapter_config.typing_while_replying:
@@ -1109,8 +1197,21 @@ def register(ctx: Any) -> Any:
         ) from exc
 
 
+def _opus_voice_trait() -> dict[str, bool]:
+    """Ask Hermes' TTS for Ogg Opus instead of MP3, which ``send_voice`` cannot deliver.
+
+    Hermes 1.0 added the field; older versions reject unknown arguments.
+    """
+    try:
+        from gateway.platform_registry import PlatformEntry
+    except ImportError:
+        return {}
+    return {"opus_voice": True} if "opus_voice" in PlatformEntry.__dataclass_fields__ else {}
+
+
 def _register(ctx: Any) -> Any:
     return ctx.register_platform(
+        **_opus_voice_trait(),
         name=TelegramUserAdapter.platform_name,
         label="Telegram User",
         adapter_factory=lambda cfg: TelegramUserAdapter(cfg),

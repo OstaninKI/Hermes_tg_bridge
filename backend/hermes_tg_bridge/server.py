@@ -10,8 +10,10 @@ import time
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -598,6 +600,7 @@ CORE_API_PATHS = frozenset(
         "/health",
         "/me",
         "/send_message",
+        "/dm/voice",
         "/dm/inbox/poll",
         "/dm/inbox/ack",
         "/dm/read",
@@ -1408,6 +1411,62 @@ async def send_file(request: Request, body: SendFileBody):
     except Exception:
         logger.exception("send_file failed")
         raise HTTPException(status_code=502, detail="Request failed")
+
+
+MAX_VOICE_BYTES = 8 * 1024 * 1024
+_voice_in_flight: set[str] = set()
+
+
+@app.post("/dm/voice")
+async def send_inline_voice(request: Request, peer: int, reply_to: int | None = None):
+    """Authenticated gateway upload. Never accept a path or URL on the core API."""
+    idempotency_key, cached = _check_send_idempotency(request)
+    if cached is not _MISSING:
+        return cached
+    if idempotency_key:
+        if idempotency_key in _voice_in_flight:
+            raise HTTPException(429, "Voice send in progress", headers={"Retry-After": "1"})
+        _voice_in_flight.add(idempotency_key)
+    try:
+        result = await _send_inline_voice(request, peer, reply_to)
+        if idempotency_key:
+            _idempotency_cache.put(idempotency_key, result)
+        return result
+    finally:
+        if idempotency_key:
+            _voice_in_flight.discard(idempotency_key)
+
+
+async def _send_inline_voice(request: Request, peer: int, reply_to: int | None):
+    _check_send_rate_limit(request)
+    if request.headers.get("content-type") != "audio/ogg":
+        raise HTTPException(415, "Expected audio/ogg")
+    caption = unquote(request.headers.get("x-voice-caption", ""))
+    if len(caption) > 1024:
+        raise HTTPException(400, "Caption too long")
+    audio = BytesIO()
+    audio.name = "voice.ogg"
+    async for chunk in request.stream():
+        if audio.tell() + len(chunk) > MAX_VOICE_BYTES:
+            raise HTTPException(413, "Voice note exceeds 8 MiB")
+        audio.write(chunk)
+    audio.seek(0)
+    header = audio.read(36)
+    if not header.startswith(b"OggS") or header[28:] != b"OpusHead":
+        raise HTTPException(415, "Expected Ogg Opus")
+    audio.seek(0)
+    try:
+        overrides = await resolve_request_policy(request)
+        return await get_bridge().send_voice(
+            peer, audio, caption=caption or None, reply_to=reply_to, policy_overrides=overrides,
+        )
+    except BridgeError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=exc.headers) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception:
+        logger.exception("send_inline_voice failed")
+        raise HTTPException(502, "Request failed")
 
 
 @app.post("/send_voice")

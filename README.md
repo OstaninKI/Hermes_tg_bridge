@@ -30,6 +30,7 @@ Hermes' built-in Telegram channel needs a bot made with @BotFather, so people ha
 - **Hardened deployment**: the Telegram session lives under a separate system user; the backend listens on `127.0.0.1` only, behind a bearer token.
 - **QR login** with 2FA, no phone code to type into a server.
 - **Inbound media**: photos, voice, video circles and files are downloaded for Hermes to read. Voice and circles are transcribed by Telegram itself when your account has Premium, otherwise by Hermes' local speech-to-text (faster-whisper, offline). Locations, shared contacts and hidden links reach the agent as text.
+- **Voice replies**: the agent can answer with a native voice message; see [Native voice replies](#native-voice-replies).
 - **Cron delivery**: Hermes scheduled jobs with `deliver=telegram_user` arrive from your account.
 - **Self-install**: a Hermes skill lets the agent set all of this up for you over chat.
 - **Extended API** (off by default for the gateway): history, dialogs, contacts, groups, channels, edits and forwards over HTTP.
@@ -380,9 +381,20 @@ This project is [MIT-licensed](LICENSE) and provided "as is", without warranty. 
 
 On the first `/dm/inbox/poll` for each allowed sender, the backend starts from Telegram's own read state. With the default `TELEGRAM_DM_INBOX_BACKFILL=unread`, the agent sees what is still unread, not the whole recent history. The position is stored in `dm_inbox_state.json`, so this happens once per sender.
 
+### Native voice replies
+
+The agent can answer with a voice note, sent from your account as a normal Telegram voice message. Update **both** the backend and the plugin for this.
+
+- **Speech.** Hermes makes the audio with its own text-to-speech (`tts.*`). The profile needs the `tts` toolset in `platform_toolsets.telegram_user`; the presets in [What contacts may do](#what-contacts-may-do) do not include it. Providers that only write MP3 also need `ffmpeg` on the Hermes host.
+- **Hermes version.** From Hermes 1.0 the plugin asks for Ogg Opus. Older versions create MP3 for this platform, which is refused; there the agent has to supply a ready Ogg Opus file.
+- **Files.** Ogg Opus only (`.ogg`, `.oga`, `.opus`), up to 8 MiB, from the `cache/` or `audio_cache/` directory of the profile that answers the contact, or from Hermes' temporary `hermes_voice/` directory. Anything else is refused.
+- **Not covered.** Cron delivery without a running gateway stays text only.
+
+The plugin posts the bytes as `audio/ogg` to `/dm/voice?peer=<numeric id>`, with optional `reply_to` and a percent-encoded `X-Voice-Caption` header. The endpoint belongs to the core API, so it works with `TELEGRAM_DISABLE_EXTENDED_API=1`. It never takes a path, so no shared directory is needed, and it follows the usual write policy, send limit and idempotency cache.
+
 ### Idempotency
 
-Send endpoints (`send_message`, `send_file`, `send_voice`, `send_sticker`, `send_location`) accept an optional `Idempotency-Key` header. A repeat with the same key within the TTL returns the cached response instead of sending again. The cache is in-memory and per process: it is lost on restart, and multiple instances would need a shared store.
+Send endpoints (`dm/voice`, `send_message`, `send_file`, `send_voice`, `send_sticker`, `send_location`) accept an optional `Idempotency-Key` header. A repeat with the same key within the TTL returns the cached response instead of sending again. The cache is in-memory and per process: it is lost on restart, and multiple instances would need a shared store.
 
 ## Extended API
 

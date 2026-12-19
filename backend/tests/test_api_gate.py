@@ -81,6 +81,94 @@ class TestExtendedApiGate(unittest.TestCase):
         with patch.dict("os.environ", {"TELEGRAM_DISABLE_EXTENDED_API": "0"}, clear=False):
             importlib.reload(server)
 
+    def test_voice_rejects_bad_uploads_and_denied_peers(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        client, server = _client(extended_disabled=True)
+        url = "/dm/voice?peer=77"
+        auth = {"Authorization": f"Bearer {CONFIG['api_token']}", "Content-Type": "audio/ogg"}
+        audio = b"OggS" + bytes(22) + b"\x01\x13OpusHead" + bytes(11)
+        self.assertEqual(client.post(url, content=audio).status_code, 401)
+        self.assertEqual(client.post(url, headers=auth, content=b"/tmp/file").status_code, 415)
+        with patch.object(server, "MAX_VOICE_BYTES", 8):
+            self.assertEqual(client.post(url, headers=auth, content=audio).status_code, 413)
+        server._config["write_allow_chat_ids"] = ["42"]
+        server._policy_store = server.PolicyStore(None)
+        telegram = AsyncMock()
+        server._bridge = server.BridgeClient(telegram, reply_delay_sec=0)
+        server._bridge._resolve_entity = AsyncMock(return_value=SimpleNamespace(id=77))
+        self.assertEqual(client.post(url, headers=auth, content=audio).status_code, 403)
+        telegram.send_file.assert_not_awaited()
+
+    def test_concurrent_inline_voice_duplicate(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        import httpx
+
+        _, server = _client(extended_disabled=True)
+        server._policy_store = server.PolicyStore(None)
+        server._bridge = AsyncMock()
+        headers = {"Authorization": "Bearer secret-token", "Content-Type": "audio/ogg",
+                   "Idempotency-Key": "concurrent-voice"}
+        audio = b"OggS" + bytes(22) + b"\x01\x13OpusHead" + bytes(11)
+
+        async def exercise():
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def send(*args, **kwargs):
+                if not started.is_set():
+                    started.set()
+                    await release.wait()
+                return {"message_id": 12}
+
+            server._bridge.send_voice.side_effect = send
+            transport = httpx.ASGITransport(app=server.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test", headers=headers) as client:
+                url = "/dm/voice?peer=42"
+                first = asyncio.create_task(client.post(url, content=audio))
+                try:
+                    await asyncio.wait_for(started.wait(), 2)
+                    duplicate = await asyncio.wait_for(client.post(url, content=audio), 2)
+                finally:
+                    release.set()
+                    original = await first
+                self.assertEqual(duplicate.status_code, 429)
+                self.assertGreater(int(duplicate.headers["Retry-After"]), 0)
+                self.assertEqual(original.status_code, 200)
+                self.assertEqual((await client.post(url, content=audio)).json(), original.json())
+                server._bridge.send_voice.assert_awaited_once()
+
+        asyncio.run(exercise())
+
+    def test_inline_voice_with_extended_api_disabled(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        client, server = _client(extended_disabled=True)
+        auth = {"Authorization": f"Bearer {CONFIG['api_token']}", "Content-Type": "audio/ogg",
+                "Idempotency-Key": "voice-test", "X-Voice-Caption": "hello%20world"}
+        audio = b"OggS" + bytes(22) + b"\x01\x13OpusHead" + bytes(11)
+        server._config["write_allow_chat_ids"] = ["42"]
+        server._policy_store = server.PolicyStore(None)
+        telegram = AsyncMock()
+        telegram.send_file.return_value = SimpleNamespace(id=12)
+        server._bridge = server.BridgeClient(telegram, reply_delay_sec=0)
+        server._bridge._resolve_entity = AsyncMock(return_value=SimpleNamespace(id=42))
+        url = "/dm/voice?peer=42&reply_to=8"
+        for _ in range(2):
+            response = client.post(url, headers=auth, content=audio)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["message_id"], 12)
+        telegram.send_file.assert_awaited_once()
+        args, kwargs = telegram.send_file.call_args
+        self.assertEqual(args[1].getvalue(), audio)
+        self.assertTrue(kwargs["voice_note"])
+        self.assertEqual(kwargs["caption"], "hello world")
+        self.assertEqual(kwargs["reply_to"], 8)
+        self.assertEqual(client.post("/send_voice", headers=auth, json={}).status_code, 404)
+
     def test_privileged_endpoints_are_gone_when_disabled(self) -> None:
         client, _ = _client(extended_disabled=True)
         auth = {"Authorization": "Bearer secret-token"}

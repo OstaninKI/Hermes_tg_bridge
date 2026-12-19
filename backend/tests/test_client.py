@@ -273,6 +273,27 @@ class TestBridgeClient(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.mock_tg.send_message.await_count, 2)
         sleep_mock.assert_any_await(1)
 
+    async def test_in_memory_voice_survives_flood_retry_and_has_duration(self) -> None:
+        from io import BytesIO
+
+        audio = b"OggS" + bytes(22) + b"\x01\x13OpusHead" + bytes(11)
+        audio += b"OggS\x00\x04" + (48000 * 7).to_bytes(8, "little") + bytes(20)
+        uploads = []
+
+        async def send_file(entity, file, **kwargs):
+            uploads.append((file.read(), kwargs["attributes"][0].duration))
+            if len(uploads) == 1:
+                raise FakeFloodWaitError(1)
+            return SimpleNamespace(id=78)
+
+        bridge = self.create_bridge(write_allow_chat_ids=["42"])
+        self.mock_tg.get_entity.return_value = SimpleNamespace(id=42, username="allowed")
+        self.mock_tg.send_file = send_file
+        with patch("hermes_tg_bridge.client.asyncio.sleep", new=AsyncMock()):
+            result = await bridge.send_voice("42", BytesIO(audio))
+        self.assertEqual(result["message_id"], 78)
+        self.assertEqual(uploads, [(audio, 7), (audio, 7)])
+
     async def test_send_message_long_flood_wait_returns_rate_limit(self) -> None:
         bridge = self.create_bridge(write_allow_chat_ids=["42"])
         entity = SimpleNamespace(id=42, username="allowed")

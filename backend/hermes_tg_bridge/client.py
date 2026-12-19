@@ -8,6 +8,7 @@ import random
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable
 from urllib.parse import urlparse
@@ -822,6 +823,13 @@ def _map_telegram_error(exc: BaseException, *, action: str) -> BridgeError:
     return BridgeError(f"Telegram request failed while trying to {action}.")
 
 
+def _ogg_opus_duration(audio: bytes) -> int:
+    """Seconds, from the last page's granule position (always 48 kHz in Opus); 0 if implausible."""
+    page = audio.rfind(b"OggS")
+    seconds = int.from_bytes(audio[page + 6 : page + 14], "little") // 48000
+    return seconds if seconds < 86400 else 0
+
+
 class BridgeClient:
     """Wraps Telethon client with reply delay, read/write scopes, and send lock."""
 
@@ -1228,14 +1236,28 @@ class BridgeClient:
     async def send_voice(
         self,
         peer: str | int,
-        file_path: str,
+        file_path: str | BytesIO,
         *,
         caption: str | None = None,
+        reply_to: int | None = None,
         policy_overrides: dict[str, object] | None = None,
     ) -> dict[str, Any]:
         policy = self._resolve_policy(policy_overrides)
-        _require_self_write(policy.write_scope, detail="Writing backend-host files is not allowed for this profile.")
-        file_path = self._resolve_upload_path(file_path)
+        # Only in-memory uploads avoid the additional backend filesystem privilege.
+        if not isinstance(file_path, BytesIO):
+            _require_self_write(policy.write_scope, detail="Writing backend-host files is not allowed for this profile.")
+            file_path = self._resolve_upload_path(file_path)
+        extra: dict[str, Any] = {}
+        if isinstance(file_path, BytesIO):
+            # Without this the bubble shows 0:00: Telethon reads durations only with hachoir installed.
+            duration = _ogg_opus_duration(file_path.getvalue())
+            extra["attributes"] = [_telethon_types().DocumentAttributeAudio(duration=duration, voice=True)]
+
+        async def upload(*args: Any, **kwargs: Any) -> Any:
+            if isinstance(file_path, BytesIO):
+                file_path.seek(0)  # a FloodWait retry would otherwise upload an empty file
+            return await self._client.send_file(*args, **kwargs)
+
         async with self._send_lock:
             entity, _ = await self._resolve_scoped_entity(
                 peer,
@@ -1244,11 +1266,13 @@ class BridgeClient:
             )
             await self._delay_before_write(policy)
             result = await self._call_telegram(
-                self._client.send_file,
+                upload,
                 entity,
                 file_path,
                 caption=caption,
                 voice_note=True,
+                **extra,
+                reply_to=reply_to,
                 action="send a voice note",
                 allow_flood_retry=True,
             )

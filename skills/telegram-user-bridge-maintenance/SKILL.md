@@ -241,6 +241,8 @@ Plugin rollback: `mv "$P" "$PB.failed" && mv "$PB" "$P"`, then `/restart`.
 
 Installs from before these settings existed may post voice transcripts back to contacts, or have no speech-to-text when Telegram Premium is unavailable. For the default profile and every routed one, `hermes -p <profile> config get` each of `stt.echo_transcripts` (`false`), `stt.provider` (`local`) and `stt.language` (the contacts' language; Hermes defaults to `en`). Anything missing: apply the speech-to-text block of the setup skill's step 7, faster-whisper install included.
 
+Voice replies need both the new backend and the new plugin: with an old backend the gateway log shows `voice to … failed: HTTP 404`. `Voice file outside …` or `Expected an Ogg Opus voice file` there means Hermes produced an unsupported file: check for Hermes 1.0 or newer and `ffmpeg`.
+
 Installs from before setup skill 1.5.0 give contacts the full toolset and every slash command. Run the "What contacts may do" check in [Access control](#4-access-control); if access is not recorded in the state file, ask the user per profile (setup skill, step 1) before setting it.
 
 **4.** The user sends `/restart`, and you run [After a Hermes update](#after-a-hermes-update-or-a-restart). Once everything passes, tell the user which old copies they can remove themselves after a few days: `/opt/hermes-tg-bridge.bak-*`, `/opt/hermes-tg-bridge.failed-*`, the plugin backup and `$T`.

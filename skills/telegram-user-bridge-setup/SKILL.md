@@ -325,7 +325,7 @@ hermes -p <profile> config set platform_toolsets.telegram_user '[memory, session
 hermes -p <profile> tools list --platform telegram_user                                             # ✓ only on the chosen toolsets
 ```
 
-Voice messages keep working with any preset: inbound speech-to-text follows `stt.*`, not this list.
+Voice messages keep working with any preset: inbound speech-to-text follows `stt.*`, not this list. Voice *replies* need the `tts` toolset: add it only if the user wants the agent to answer with voice messages (Hermes 1.0 or newer; `ffmpeg` for text-to-speech providers that only write MP3).
 
 **Slash commands.** Without an admin list, every contact can run every gateway command (`/update`, `/restart`, `/approve`, …) through the user's account. In `$HH/config.yaml`, under `gateway.platforms.telegram_user.extra`, add the linked account's numeric id from step 6 as the only admin:
 
